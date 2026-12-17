@@ -16,6 +16,7 @@ export interface AuthConfig {
   googleClientId?: string;
   googleClientSecret?: string;
   googleRedirectUri?: string;
+  verifyExternalToken?: (token: string) => Promise<AuthUser | null>;
 }
 
 interface TokenPayload {
@@ -47,6 +48,7 @@ function safeEqualString(a: string, b: string): boolean {
 
 export class AuthManager {
   readonly config: AuthConfig;
+  private readonly externalTokenCache = new Map<string, { user: AuthUser; expiresAt: number }>();
 
   constructor(opts: Partial<AuthConfig> & { mode?: 'local' | 'supabase' } = {}) {
     const coordinatorToken =
@@ -68,7 +70,8 @@ export class AuthManager {
       authSecret,
       googleClientId: opts.googleClientId ?? process.env.GOOGLE_CLIENT_ID,
       googleClientSecret: opts.googleClientSecret ?? process.env.GOOGLE_CLIENT_SECRET,
-      googleRedirectUri: opts.googleRedirectUri ?? process.env.GOOGLE_REDIRECT_URI
+      googleRedirectUri: opts.googleRedirectUri ?? process.env.GOOGLE_REDIRECT_URI,
+      verifyExternalToken: opts.verifyExternalToken
     };
   }
 
@@ -167,6 +170,28 @@ export class AuthManager {
     const token = this.extractTokenFromRequest(req, requestUrl);
     if (!token) return null;
     return this.verifyToken(token);
+  }
+
+  async authenticateRequestAsync(req: IncomingMessage, requestUrl?: URL): Promise<AuthUser | null> {
+    const token = this.extractTokenFromRequest(req, requestUrl);
+    if (!token) return null;
+    const localUser = this.verifyToken(token);
+    if (localUser) return localUser;
+
+    if (!this.config.verifyExternalToken) return null;
+    const cached = this.externalTokenCache.get(token);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.user;
+    }
+
+    const externalUser = await this.config.verifyExternalToken(token);
+    if (externalUser) {
+      this.externalTokenCache.set(token, {
+        user: externalUser,
+        expiresAt: Date.now() + 60_000
+      });
+    }
+    return externalUser;
   }
 
   devLogin(name: string, email?: string | null): { token: string; user: AuthUser } {

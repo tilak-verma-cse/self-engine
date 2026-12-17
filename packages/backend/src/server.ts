@@ -26,7 +26,7 @@ import {
   type WorkerProfile
 } from '@self-engine/protocol';
 import { normalizeBlobRef, type BlobStore } from '@self-engine/storage';
-import { AuthManager } from './auth.js';
+import { AuthManager, type AuthUser } from './auth.js';
 import { compileContextPrompt, resolveEffectiveAllowedPaths } from './governance.js';
 import type { SwarmBackend } from './types.js';
 
@@ -45,6 +45,7 @@ export interface HubServerOptions {
   googleClientId?: string;
   googleClientSecret?: string;
   googleRedirectUri?: string;
+  verifyExternalToken?: (token: string) => Promise<AuthUser | null>;
 }
 
 const MAX_CONTEXT_FILES = 50;
@@ -126,7 +127,8 @@ export class HubServer {
       authSecret: opts.authSecret,
       googleClientId: opts.googleClientId,
       googleClientSecret: opts.googleClientSecret,
-      googleRedirectUri: opts.googleRedirectUri
+      googleRedirectUri: opts.googleRedirectUri,
+      verifyExternalToken: opts.verifyExternalToken
     });
   }
 
@@ -759,7 +761,7 @@ export class HubServer {
       }
 
       if (this.auth.isAuthRequired && !this.isPublicApiRoute(method, pathname)) {
-        const user = this.auth.authenticateRequest(req, reqUrl);
+        const user = await this.auth.authenticateRequestAsync(req, reqUrl);
         if (!user) {
           throw new HttpError(401, 'Unauthorized');
         }
@@ -773,7 +775,7 @@ export class HubServer {
       }
 
       if (method === 'GET' && pathname === '/api/auth/me') {
-        const user = this.auth.authenticateRequest(req, reqUrl);
+        const user = await this.auth.authenticateRequestAsync(req, reqUrl);
         this.sendJson(res, 200, { authenticated: Boolean(user), user });
         return;
       }
