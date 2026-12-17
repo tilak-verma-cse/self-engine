@@ -1,0 +1,25 @@
+{
+  "name": "self-engine",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Open-source distributed BYO-Account /swarm orchestration middle layer with Antigravity as Coordinator",
+  "engines": {
+    "node": "22.x"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm -w @self-engine/protocol run build && npm -w @self-engine/storage run build && npm -w @self-engine/backend run build && npm -w @self-engine/mcp-server run build && npm -w @self-engine/worker run build && npm -w @self-engine/dashboard run build",
+    "test": "vitest run",
+    "dev:hub": "tsx packages/backend/src/local/cli.ts start",
+    "load-test": "tsx scripts/load-test-100.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

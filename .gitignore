@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.self-engine/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local

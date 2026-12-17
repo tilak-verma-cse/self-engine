@@ -1,0 +1,35 @@
+services:
+  self-engine-hub:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: self-engine-hub:1.0.0
+    container_name: self-engine-hub
+    restart: unless-stopped
+    ports:
+      - "${PORT:-4040}:4040"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HOST: 0.0.0.0
+      PORT: 4040
+      SELF_ENGINE_DATA_DIR: /data/hub-data
+      SELF_ENGINE_DASHBOARD_DIST: /app/packages/dashboard/dist
+    volumes:
+      - self_engine_data:/data/hub-data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:4040/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  self_engine_data:

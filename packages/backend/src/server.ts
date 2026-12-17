@@ -1,0 +1,1436 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { WebSocket, WebSocketServer } from 'ws';
+import {
+  ContextBundleSchema,
+  DeliverableSchema,
+  getWorkflowPack,
+  GovernanceModeSchema,
+  matchesGlob,
+  normalizeRepoPath,
+  RelaySubmissionSchema,
+  TaskStatusSchema,
+  WORKFLOW_PACKS,
+  WorkflowPackIdSchema,
+  WorkerRoleSchema,
+  WorkerStatusSchema,
+  WorkerToHubMsgSchema,
+  type ContextBundle,
+  type DashboardEventMsg,
+  type Deliverable,
+  type HubToWorkerMsg,
+  type TaskRecord,
+  type WorkflowPackId,
+  type WorkerProfile
+} from '@self-engine/protocol';
+import { normalizeBlobRef, type BlobStore } from '@self-engine/storage';
+import { AuthManager } from './auth.js';
+import { compileContextPrompt, resolveEffectiveAllowedPaths } from './governance.js';
+import type { SwarmBackend } from './types.js';
+
+export interface HubServerOptions {
+  backend: SwarmBackend;
+  blobStore: BlobStore;
+  port?: number;
+  host?: string;
+  repoRoot?: string;
+  dashboardDistDir?: string;
+  dispatchIntervalMs?: number;
+  reapIntervalMs?: number;
+  coordinatorToken?: string;
+  requireAuth?: boolean;
+  authSecret?: string;
+  googleClientId?: string;
+  googleClientSecret?: string;
+  googleRedirectUri?: string;
+}
+
+const MAX_CONTEXT_FILES = 50;
+const MAX_CONTEXT_BYTES = 256 * 1024;
+const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', '.self-engine']);
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.txt': 'text/plain; charset=utf-8'
+};
+
+class HttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+export class HubServer {
+  readonly backend: SwarmBackend;
+  readonly blobStore: BlobStore;
+  readonly auth: AuthManager;
+
+  private readonly host: string;
+  private readonly requestedPort: number;
+  private readonly repoRoot: string | null;
+  private readonly dashboardDistDir: string;
+  private readonly dispatchIntervalMs: number;
+  private readonly reapIntervalMs: number;
+
+  private httpServer: Server | null = null;
+  private wssWorker: WebSocketServer | null = null;
+  private wssDashboard: WebSocketServer | null = null;
+
+  private readonly workerSockets = new Map<string, WebSocket>();
+  private readonly dashboardSockets = new Set<WebSocket>();
+  private readonly blobContentTypes = new Map<string, string>();
+
+  private dispatchTimer: ReturnType<typeof setInterval> | null = null;
+  private reapTimer: ReturnType<typeof setInterval> | null = null;
+  private initPromise: Promise<void> | null = null;
+  private dispatching = false;
+  private dispatchPending = false;
+  private reaping = false;
+  private actualPort = 0;
+
+  constructor(opts: HubServerOptions) {
+    this.backend = opts.backend;
+    this.blobStore = opts.blobStore;
+    this.host = opts.host ?? '127.0.0.1';
+    this.requestedPort = opts.port ?? 4040;
+    this.repoRoot = opts.repoRoot ? path.resolve(opts.repoRoot) : null;
+
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    this.dashboardDistDir = opts.dashboardDistDir
+      ? path.resolve(opts.dashboardDistDir)
+      : path.resolve(here, '..', '..', 'dashboard', 'dist');
+
+    this.dispatchIntervalMs = opts.dispatchIntervalMs ?? 250;
+    this.reapIntervalMs = opts.reapIntervalMs ?? 2000;
+
+    this.auth = new AuthManager({
+      mode: opts.backend.mode,
+      requireAuth: opts.requireAuth,
+      coordinatorToken: opts.coordinatorToken,
+      authSecret: opts.authSecret,
+      googleClientId: opts.googleClientId,
+      googleClientSecret: opts.googleClientSecret,
+      googleRedirectUri: opts.googleRedirectUri
+    });
+  }
+
+  get port(): number {
+    return this.actualPort;
+  }
+
+  get url(): string {
+    return `http://${this.host}:${this.actualPort}`;
+  }
+
+  private ensureInitialized(): Promise<void> {
+    if (!this.initPromise) {
+      this.initPromise = this.backend
+        .ensureDefaultProject()
+        .then(() => undefined)
+        .catch((err) => {
+          this.initPromise = null;
+          throw err;
+        });
+    }
+    return this.initPromise;
+  }
+
+  public async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    await this.ensureInitialized();
+    await this.handleHttp(req, res);
+  }
+
+  async start(): Promise<{ port: number; url: string }> {
+    if (this.httpServer) {
+      return { port: this.actualPort, url: this.url };
+    }
+
+    await this.ensureInitialized();
+
+    this.wssWorker = new WebSocketServer({ noServer: true });
+    this.wssDashboard = new WebSocketServer({ noServer: true });
+
+    this.wssWorker.on('connection', (ws) => this.handleWorkerWs(ws));
+    this.wssDashboard.on('connection', (ws) => void this.handleDashboardWs(ws));
+
+    this.httpServer = createServer((req, res) => {
+      void this.handleHttp(req, res);
+    });
+
+    this.httpServer.on('upgrade', (req, socket, head) => {
+      const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+      const pathname = reqUrl.pathname;
+
+      if (pathname !== '/ws' && pathname !== '/ws/dashboard') {
+        socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      if (this.auth.isAuthRequired) {
+        const user = this.auth.authenticateRequest(req, reqUrl);
+        if (!user) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      }
+
+      if (pathname === '/ws') {
+        this.wssWorker!.handleUpgrade(req, socket, head, (ws) => {
+          this.wssWorker!.emit('connection', ws, req);
+        });
+      } else {
+        this.wssDashboard!.handleUpgrade(req, socket, head, (ws) => {
+          this.wssDashboard!.emit('connection', ws, req);
+        });
+      }
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => reject(err);
+      this.httpServer!.once('error', onError);
+      this.httpServer!.listen(this.requestedPort, this.host, () => {
+        this.httpServer!.off('error', onError);
+        const addr = this.httpServer!.address();
+        if (addr && typeof addr === 'object') {
+          this.actualPort = addr.port;
+        } else {
+          this.actualPort = this.requestedPort;
+        }
+        resolve();
+      });
+    });
+
+    this.dispatchTimer = setInterval(() => {
+      void this.runDispatchCycle();
+    }, this.dispatchIntervalMs);
+    this.dispatchTimer.unref?.();
+
+    this.reapTimer = setInterval(() => {
+      void this.runReapCycle();
+    }, this.reapIntervalMs);
+    this.reapTimer.unref?.();
+
+    return { port: this.actualPort, url: this.url };
+  }
+
+  async stop(): Promise<void> {
+    if (this.dispatchTimer) {
+      clearInterval(this.dispatchTimer);
+      this.dispatchTimer = null;
+    }
+    if (this.reapTimer) {
+      clearInterval(this.reapTimer);
+      this.reapTimer = null;
+    }
+
+    for (const ws of this.workerSockets.values()) {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.workerSockets.clear();
+
+    for (const ws of this.dashboardSockets) {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.dashboardSockets.clear();
+
+    await Promise.all([
+      new Promise<void>((resolve) =>
+        this.wssWorker ? this.wssWorker.close(() => resolve()) : resolve()
+      ),
+      new Promise<void>((resolve) =>
+        this.wssDashboard ? this.wssDashboard.close(() => resolve()) : resolve()
+      ),
+      new Promise<void>((resolve) =>
+        this.httpServer ? this.httpServer.close(() => resolve()) : resolve()
+      )
+    ]);
+
+    this.wssWorker = null;
+    this.wssDashboard = null;
+    this.httpServer = null;
+  }
+
+  private sendWorkerMsg(ws: WebSocket, msg: HubToWorkerMsg): void {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(msg));
+    }
+  }
+
+  private broadcastDashboard(msg: DashboardEventMsg): void {
+    if (this.dashboardSockets.size === 0) return;
+    const payload = JSON.stringify(msg);
+    for (const ws of this.dashboardSockets) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(payload);
+      }
+    }
+  }
+
+  private scheduleDispatch(): void {
+    if (this.dispatching) {
+      this.dispatchPending = true;
+      return;
+    }
+    queueMicrotask(() => {
+      void this.runDispatchCycle();
+    });
+  }
+
+  async runDispatchCycle(): Promise<void> {
+    if (this.dispatching) {
+      this.dispatchPending = true;
+      return;
+    }
+    this.dispatching = true;
+    try {
+      do {
+        this.dispatchPending = false;
+        const project = await this.backend.getProject();
+
+        const recovered = await this.backend.sweepExpiredCooldowns(project.id);
+        for (const w of recovered) {
+          this.broadcastDashboard({ type: 'worker:updated', worker: w });
+        }
+
+        if (this.workerSockets.size === 0) continue;
+
+        const queuedTasks = await this.backend.listTasks({ status: 'queued' }, project.id);
+        if (queuedTasks.length === 0) continue;
+
+        const idleWorkers = await this.backend.listWorkers({ status: 'idle' }, project.id);
+        for (const w of idleWorkers) {
+          const ws = this.workerSockets.get(w.id);
+          if (!ws || ws.readyState !== WebSocket.OPEN) continue;
+
+          const claimed = await this.backend.claimNextTask(project.id, w.id);
+          if (!claimed) continue;
+
+          const updatedWorker = await this.backend.getWorker(w.id);
+          this.sendWorkerMsg(ws, { type: 'task:dispatch', task: claimed });
+          this.broadcastDashboard({ type: 'task:updated', task: claimed });
+          if (updatedWorker) {
+            this.broadcastDashboard({ type: 'worker:updated', worker: updatedWorker });
+          }
+        }
+      } while (this.dispatchPending);
+    } catch {
+      // keep background loop alive
+    } finally {
+      this.dispatching = false;
+    }
+  }
+
+  async runReapCycle(): Promise<void> {
+    if (this.reaping) return;
+    this.reaping = true;
+    try {
+      const project = await this.backend.getProject();
+      const recovered = await this.backend.sweepExpiredCooldowns(project.id);
+      for (const w of recovered) {
+        this.broadcastDashboard({ type: 'worker:updated', worker: w });
+      }
+
+      const reaped = await this.backend.reapExpiredLeases(project.id);
+      if (reaped.length > 0) {
+        for (const item of reaped) {
+          const t = await this.backend.getTask(item.taskId);
+          if (t) this.broadcastDashboard({ type: 'task:updated', task: t });
+          if (item.workerId) {
+            const w = await this.backend.getWorker(item.workerId);
+            if (w) this.broadcastDashboard({ type: 'worker:updated', worker: w });
+          }
+          if (item.escalationMessage) {
+            this.broadcastDashboard({ type: 'board:message', message: item.escalationMessage });
+          }
+        }
+        this.scheduleDispatch();
+      } else if (recovered.length > 0) {
+        this.scheduleDispatch();
+      }
+    } catch {
+      // keep reaper loop alive
+    } finally {
+      this.reaping = false;
+    }
+  }
+
+  private async handleDashboardWs(ws: WebSocket): Promise<void> {
+    this.dashboardSockets.add(ws);
+    ws.on('close', () => {
+      this.dashboardSockets.delete(ws);
+    });
+    ws.on('error', () => {
+      this.dashboardSockets.delete(ws);
+    });
+
+    try {
+      const snap = await this.backend.getStateSnapshot();
+      if (ws.readyState === WebSocket.OPEN) {
+        const msg: DashboardEventMsg = {
+          type: 'snapshot',
+          project: snap.project,
+          workers: snap.workers,
+          tasks: snap.tasks,
+          messages: snap.messages
+        };
+        ws.send(JSON.stringify(msg));
+      }
+    } catch {
+      // ignore if closed before snapshot completes
+    }
+  }
+
+  private handleWorkerWs(ws: WebSocket): void {
+    let boundWorkerId: string | null = null;
+
+    ws.on('close', () => {
+      if (boundWorkerId && this.workerSockets.get(boundWorkerId) === ws) {
+        this.workerSockets.delete(boundWorkerId);
+        void this.backend.setWorkerOffline(boundWorkerId).then((w) => {
+          if (w) this.broadcastDashboard({ type: 'worker:updated', worker: w });
+        });
+      }
+    });
+
+    ws.on('error', () => {
+      // Let 'close' handle socket cleanup and the 'offline' state transition.
+    });
+
+    ws.on('message', (raw) => {
+      void (async () => {
+        try {
+          const text = typeof raw === 'string' ? raw : raw.toString('utf8');
+          const parsedJson = JSON.parse(text) as unknown;
+          const parsed = WorkerToHubMsgSchema.safeParse(parsedJson);
+          if (!parsed.success) {
+            this.sendWorkerMsg(ws, {
+              type: 'error',
+              message: `Invalid message: ${parsed.error.issues.map((i) => i.message).join('; ')}`
+            });
+            return;
+          }
+
+          const msg = parsed.data;
+          switch (msg.type) {
+            case 'ping': {
+              this.sendWorkerMsg(ws, { type: 'pong', ts: new Date().toISOString() });
+              break;
+            }
+            case 'worker:register': {
+              const worker = await this.backend.registerWorker({
+                name: msg.name,
+                deviceId: msg.deviceId,
+                ownerLabel: msg.ownerLabel,
+                ownerEmail: msg.ownerEmail ?? null,
+                avatarUrl: msg.avatarUrl ?? null,
+                department: msg.department,
+                roles: msg.roles,
+                tier: msg.tier,
+                provider: msg.provider,
+                model: msg.model,
+                maxContextTokens: msg.maxContextTokens
+              });
+              boundWorkerId = worker.id;
+              const prev = this.workerSockets.get(worker.id);
+              if (prev && prev !== ws) {
+                try {
+                  prev.close();
+                } catch {
+                  // ignore
+                }
+              }
+              this.workerSockets.set(worker.id, ws);
+              this.sendWorkerMsg(ws, { type: 'registered', worker });
+              this.broadcastDashboard({ type: 'worker:updated', worker });
+              this.scheduleDispatch();
+              break;
+            }
+            case 'worker:heartbeat': {
+              await this.backend.heartbeatWorker(msg.workerId, msg.activeTaskId);
+              break;
+            }
+            case 'task:complete': {
+              const buf = await this.blobStore.get(msg.deliverableRef);
+              const deliverable = DeliverableSchema.parse(JSON.parse(buf.toString('utf8')));
+              const res = await this.backend.submitDeliverable(
+                msg.taskId,
+                msg.workerId,
+                deliverable,
+                msg.deliverableRef
+              );
+              this.broadcastDashboard({ type: 'task:updated', task: res.task });
+              this.broadcastDashboard({ type: 'worker:updated', worker: res.worker });
+              for (const st of res.spawnedSubtasks) {
+                this.broadcastDashboard({ type: 'task:updated', task: st });
+              }
+              for (const bm of res.boardMessages) {
+                this.broadcastDashboard({ type: 'board:message', message: bm });
+              }
+              this.scheduleDispatch();
+              break;
+            }
+            case 'task:fail': {
+              const res = await this.backend.failTask(msg.taskId, msg.workerId, msg.reason);
+              this.broadcastDashboard({ type: 'task:updated', task: res.task });
+              this.broadcastDashboard({ type: 'worker:updated', worker: res.worker });
+              for (const bm of res.boardMessages) {
+                this.broadcastDashboard({ type: 'board:message', message: bm });
+              }
+              this.scheduleDispatch();
+              break;
+            }
+            case 'worker:cooldown': {
+              const res = await this.backend.cooldownWorker(
+                msg.workerId,
+                msg.retryAfterSec,
+                msg.reason,
+                msg.taskId ?? undefined
+              );
+              this.broadcastDashboard({ type: 'worker:updated', worker: res.worker });
+              if (res.releasedTask) {
+                this.broadcastDashboard({ type: 'task:updated', task: res.releasedTask });
+              }
+              this.scheduleDispatch();
+              break;
+            }
+          }
+        } catch (err) {
+          this.sendWorkerMsg(ws, {
+            type: 'error',
+            message: err instanceof Error ? err.message : String(err)
+          });
+        }
+      })();
+    });
+  }
+
+  async buildContextBundle(task: TaskRecord): Promise<ContextBundle> {
+    if (task.contextBundleRef) {
+      const buf = await this.blobStore.get(task.contextBundleRef);
+      return ContextBundleSchema.parse(JSON.parse(buf.toString('utf8')));
+    }
+
+    const depts = await this.backend.listDepartments(task.projectId);
+    const dept = depts.find((d) => d.name === task.department) ?? null;
+    const effectiveAllowed = resolveEffectiveAllowedPaths(task, dept);
+
+    const brainDocs: Record<string, string> = {};
+    for (const key of task.brainKeys) {
+      const doc = await this.backend.getBrainDoc(key, task.projectId);
+      if (doc) {
+        brainDocs[key] = doc.content;
+      }
+    }
+
+    const files: Record<string, string> = {};
+    if (this.repoRoot && effectiveAllowed.length > 0 && existsSync(this.repoRoot)) {
+      const realRoot = realpathSync(this.repoRoot);
+      let totalBytes = 0;
+      let fileCount = 0;
+
+      const walk = (dirAbs: string, relBase: string): void => {
+        if (fileCount >= MAX_CONTEXT_FILES || totalBytes >= MAX_CONTEXT_BYTES) return;
+        const entries = readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) =>
+          a.name.localeCompare(b.name)
+        );
+        for (const entry of entries) {
+          if (fileCount >= MAX_CONTEXT_FILES || totalBytes >= MAX_CONTEXT_BYTES) break;
+          if (IGNORED_DIRS.has(entry.name)) continue;
+          if (entry.name === '.env' || entry.name.startsWith('.env.')) continue;
+
+          const fullPath = path.join(dirAbs, entry.name);
+          const relPathRaw = relBase ? `${relBase}/${entry.name}` : entry.name;
+          const normRel = normalizeRepoPath(relPathRaw);
+          if (!normRel) continue;
+
+          let stat;
+          try {
+            stat = lstatSync(fullPath);
+          } catch {
+            continue;
+          }
+          if (stat.isSymbolicLink()) continue;
+
+          if (stat.isDirectory()) {
+            walk(fullPath, normRel);
+            continue;
+          }
+
+          if (!stat.isFile()) continue;
+
+          try {
+            const realFile = realpathSync(fullPath);
+            if (!realFile.startsWith(`${realRoot}${path.sep}`) && realFile !== realRoot) {
+              continue;
+            }
+          } catch {
+            continue;
+          }
+
+          if (!effectiveAllowed.some((pat) => matchesGlob(normRel, pat))) {
+            continue;
+          }
+
+          const rawBuf = readFileSync(fullPath);
+          if (totalBytes + rawBuf.byteLength > MAX_CONTEXT_BYTES) {
+            continue;
+          }
+
+          files[normRel] = rawBuf.toString('utf8');
+          totalBytes += rawBuf.byteLength;
+          fileCount++;
+        }
+      };
+
+      walk(realRoot, '');
+    }
+
+    return {
+      taskId: task.id,
+      department: task.department,
+      departmentOwnedPaths: dept?.ownedPaths ?? [],
+      allowedPaths: task.allowedPaths,
+      brainDocs,
+      files,
+      createdAt: new Date().toISOString()
+    };
+  }
+
+  private rememberBlobContentType(ref: string, contentType: string): void {
+    if (this.blobContentTypes.size >= 5000) {
+      const firstKey = this.blobContentTypes.keys().next().value;
+      if (firstKey) this.blobContentTypes.delete(firstKey);
+    }
+    this.blobContentTypes.set(ref, contentType);
+  }
+
+  private async readBodyBuffer(req: IncomingMessage, maxBytes = 10 * 1024 * 1024): Promise<Buffer> {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of req) {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      total += buf.byteLength;
+      if (total > maxBytes) {
+        throw new HttpError(413, 'Request body too large');
+      }
+      chunks.push(buf);
+    }
+    return Buffer.concat(chunks);
+  }
+
+  private async readJsonBody<T = Record<string, unknown>>(req: IncomingMessage): Promise<T> {
+    const buf = await this.readBodyBuffer(req);
+    if (buf.byteLength === 0) return {} as T;
+    try {
+      return JSON.parse(buf.toString('utf8')) as T;
+    } catch {
+      throw new HttpError(400, 'Invalid JSON body');
+    }
+  }
+
+  private sendJson(
+    res: ServerResponse,
+    status: number,
+    data: unknown,
+    extraHeaders?: Record<string, string>
+  ): void {
+    const body = JSON.stringify(data);
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      ...extraHeaders
+    });
+    res.end(body);
+  }
+
+  private isPublicApiRoute(method: string, pathname: string): boolean {
+    if (method === 'GET' && pathname === '/api/health') return true;
+    if (method === 'GET' && pathname === '/api/packs') return true;
+    if (method === 'GET' && pathname === '/api/auth/me') return true;
+    if (method === 'POST' && pathname === '/api/auth/dev-login') return true;
+    if (method === 'GET' && pathname === '/api/auth/google/url') return true;
+    if (method === 'GET' && pathname === '/api/auth/google/callback') return true;
+    return false;
+  }
+
+  async applyWorkflowPack(
+    packId: WorkflowPackId,
+    overwrite = false
+  ): Promise<{
+    applied: true;
+    packId: WorkflowPackId;
+    departmentsCreated: string[];
+    brainDocsWritten: string[];
+  }> {
+    const pack = getWorkflowPack(packId);
+    const existingDepts = await this.backend.listDepartments();
+    const existingDeptNames = new Set(existingDepts.map((d) => d.name));
+    const departmentsCreated: string[] = [];
+
+    for (const dept of pack.departments) {
+      if (!existingDeptNames.has(dept.name)) {
+        await this.backend.createDepartment({
+          name: dept.name,
+          description: dept.description,
+          ownedPaths: dept.ownedPaths
+        });
+        existingDeptNames.add(dept.name);
+        departmentsCreated.push(dept.name);
+      }
+    }
+
+    const brainDocsWritten: string[] = [];
+    for (const [key, content] of Object.entries(pack.brainTemplates)) {
+      const existingDoc = await this.backend.getBrainDoc(key);
+      if (!existingDoc || overwrite) {
+        const doc = await this.backend.putBrainDoc(key, content, 'pack-bootstrap');
+        this.broadcastDashboard({ type: 'brain:updated', doc });
+        brainDocsWritten.push(key);
+      }
+    }
+
+    const announcement = await this.backend.postBoardMessage({
+      room: 'general',
+      author: 'system',
+      kind: 'chat',
+      body: `Applied workflow pack "${pack.name}" (${pack.id}): ${departmentsCreated.length} department(s) created, ${brainDocsWritten.length} brain doc(s) written.`
+    });
+    this.broadcastDashboard({ type: 'board:message', message: announcement });
+
+    return {
+      applied: true,
+      packId: pack.id,
+      departmentsCreated,
+      brainDocsWritten
+    };
+  }
+
+  private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const method = (req.method ?? 'GET').toUpperCase();
+    const origin = `http://${req.headers.host ?? `${this.host}:${this.actualPort}`}`;
+    const reqUrl = new URL(req.url ?? '/', origin);
+    const pathname = reqUrl.pathname;
+
+    if (method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization'
+      });
+      res.end();
+      return;
+    }
+
+    try {
+      if (!pathname.startsWith('/api/') && pathname !== '/api') {
+        if (method === 'GET') {
+          this.serveStaticDashboard(pathname, res);
+          return;
+        }
+        throw new HttpError(404, 'Not found');
+      }
+
+      if (this.auth.isAuthRequired && !this.isPublicApiRoute(method, pathname)) {
+        const user = this.auth.authenticateRequest(req, reqUrl);
+        if (!user) {
+          throw new HttpError(401, 'Unauthorized');
+        }
+      }
+
+      // Auth & Health
+      if (method === 'GET' && pathname === '/api/health') {
+        const project = await this.backend.getProject();
+        this.sendJson(res, 200, { ok: true, mode: this.backend.mode, project });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/auth/me') {
+        const user = this.auth.authenticateRequest(req, reqUrl);
+        this.sendJson(res, 200, { authenticated: Boolean(user), user });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/dev-login') {
+        const body = await this.readJsonBody<{ name?: string; email?: string | null }>(req);
+        const name = typeof body.name === 'string' && body.name.trim() ? body.name : 'local-user';
+        const result = this.auth.devLogin(name, body.email ?? null);
+        this.sendJson(res, 200, result, {
+          'Set-Cookie': `se_session=${encodeURIComponent(result.token)}; HttpOnly; Path=/; SameSite=Lax`
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/auth/google/url') {
+        this.sendJson(res, 200, this.auth.getGoogleAuthUrl(origin));
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/auth/google/callback') {
+        const code = reqUrl.searchParams.get('code');
+        if (!code) throw new HttpError(400, 'Missing code query parameter');
+        const { token } = await this.auth.exchangeGoogleCode(code, origin);
+        res.writeHead(302, {
+          Location: `/?token=${encodeURIComponent(token)}`,
+          'Set-Cookie': `se_session=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax`
+        });
+        res.end();
+        return;
+      }
+
+      // State, Governance, Packs, Departments
+      if (method === 'GET' && pathname === '/api/packs') {
+        this.sendJson(res, 200, { packs: WORKFLOW_PACKS });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/packs/apply') {
+        const body = await this.readJsonBody<{ packId?: unknown; overwrite?: unknown }>(req);
+        const parsedPackId = WorkflowPackIdSchema.safeParse(body.packId);
+        if (!parsedPackId.success) {
+          throw new HttpError(
+            400,
+            'Invalid packId; expected "software-company" or "discovery-lab"'
+          );
+        }
+        const result = await this.applyWorkflowPack(
+          parsedPackId.data,
+          Boolean(body.overwrite)
+        );
+        this.sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/state') {
+        const snap = await this.backend.getStateSnapshot();
+        this.sendJson(res, 200, snap);
+        return;
+      }
+
+      if (method === 'PATCH' && pathname === '/api/project/governance') {
+        const body = await this.readJsonBody<{
+          mode?: unknown;
+          governanceMode?: unknown;
+          maxSubtasksPerMission?: number;
+          quarantineAfterFailures?: number;
+          defaultLeaseTtlSec?: number;
+        }>(req);
+        const mode = GovernanceModeSchema.parse(body.mode ?? body.governanceMode);
+        const project = await this.backend.updateGovernance({
+          mode,
+          maxSubtasksPerMission: body.maxSubtasksPerMission,
+          quarantineAfterFailures: body.quarantineAfterFailures,
+          defaultLeaseTtlSec: body.defaultLeaseTtlSec
+        });
+        this.broadcastDashboard({ type: 'project:updated', project });
+        this.sendJson(res, 200, { project });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/departments') {
+        const departments = await this.backend.listDepartments();
+        this.sendJson(res, 200, { departments });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/departments') {
+        const body = await this.readJsonBody<{
+          name?: string;
+          description?: string;
+          ownedPaths?: string[];
+          managerWorkerId?: string | null;
+        }>(req);
+        if (!body.name || typeof body.name !== 'string') {
+          throw new HttpError(400, 'Department name is required');
+        }
+        const department = await this.backend.createDepartment({
+          name: body.name,
+          description: body.description,
+          ownedPaths: body.ownedPaths,
+          managerWorkerId: body.managerWorkerId
+        });
+        this.sendJson(res, 201, { department });
+        return;
+      }
+
+      // Workers
+      if (method === 'GET' && pathname === '/api/workers') {
+        const department = reqUrl.searchParams.get('department') || undefined;
+        const statusParam = reqUrl.searchParams.get('status') || undefined;
+        const roleParam = reqUrl.searchParams.get('role') || undefined;
+        const workers = await this.backend.listWorkers({
+          department,
+          status: statusParam ? WorkerStatusSchema.parse(statusParam) : undefined,
+          role: roleParam ? WorkerRoleSchema.parse(roleParam) : undefined
+        });
+        this.sendJson(res, 200, { workers });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/workers/register') {
+        const body = await this.readJsonBody<{
+          name?: string;
+          deviceId?: string;
+          ownerLabel?: string;
+          ownerEmail?: string | null;
+          avatarUrl?: string | null;
+          department?: string;
+          roles?: unknown;
+          tier?: WorkerProfile['tier'];
+          provider?: string;
+          model?: string;
+          maxContextTokens?: number;
+        }>(req);
+        if (!body.name || !body.department || !body.provider || !Array.isArray(body.roles)) {
+          throw new HttpError(400, 'Missing required worker registration fields');
+        }
+        const roles = body.roles.map((r) => WorkerRoleSchema.parse(r));
+        const worker = await this.backend.registerWorker({
+          name: body.name,
+          deviceId: body.deviceId,
+          ownerLabel: body.ownerLabel,
+          ownerEmail: body.ownerEmail,
+          avatarUrl: body.avatarUrl,
+          department: body.department,
+          roles,
+          tier: body.tier,
+          provider: body.provider,
+          model: body.model,
+          maxContextTokens: body.maxContextTokens
+        });
+        this.broadcastDashboard({ type: 'worker:updated', worker });
+        this.sendJson(res, 200, { worker });
+        return;
+      }
+
+      const workerHeartbeatMatch = /^\/api\/workers\/([^/]+)\/heartbeat$/.exec(pathname);
+      if (method === 'POST' && workerHeartbeatMatch) {
+        const workerId = decodeURIComponent(workerHeartbeatMatch[1]);
+        const body = await this.readJsonBody<{ activeTaskId?: string | null }>(req);
+        const worker = await this.backend.heartbeatWorker(workerId, body.activeTaskId);
+        this.sendJson(res, 200, { worker });
+        return;
+      }
+
+      const workerCooldownMatch = /^\/api\/workers\/([^/]+)\/cooldown$/.exec(pathname);
+      if (method === 'POST' && workerCooldownMatch) {
+        const workerId = decodeURIComponent(workerCooldownMatch[1]);
+        const body = await this.readJsonBody<{
+          retryAfterSec?: number;
+          reason?: string;
+          taskId?: string;
+        }>(req);
+        const retryAfterSec =
+          typeof body.retryAfterSec === 'number' && body.retryAfterSec > 0
+            ? body.retryAfterSec
+            : 5;
+        const result = await this.backend.cooldownWorker(
+          workerId,
+          retryAfterSec,
+          body.reason ?? 'rate_limit',
+          body.taskId
+        );
+        this.broadcastDashboard({ type: 'worker:updated', worker: result.worker });
+        if (result.releasedTask) {
+          this.broadcastDashboard({ type: 'task:updated', task: result.releasedTask });
+          this.scheduleDispatch();
+        }
+        this.sendJson(res, 200, { worker: result.worker });
+        return;
+      }
+
+      const workerClaimMatch = /^\/api\/workers\/([^/]+)\/claim$/.exec(pathname);
+      if (method === 'POST' && workerClaimMatch) {
+        const workerId = decodeURIComponent(workerClaimMatch[1]);
+        const project = await this.backend.getProject();
+        const task = await this.backend.claimNextTask(project.id, workerId);
+        if (task) {
+          this.broadcastDashboard({ type: 'task:updated', task });
+          const worker = await this.backend.getWorker(workerId);
+          if (worker) this.broadcastDashboard({ type: 'worker:updated', worker });
+        }
+        this.sendJson(res, 200, { task });
+        return;
+      }
+
+      const workerUnquarantineMatch = /^\/api\/workers\/([^/]+)\/unquarantine$/.exec(pathname);
+      if (method === 'POST' && workerUnquarantineMatch) {
+        const workerId = decodeURIComponent(workerUnquarantineMatch[1]);
+        const worker = await this.backend.unquarantineWorker(workerId);
+        this.broadcastDashboard({ type: 'worker:updated', worker });
+        this.scheduleDispatch();
+        this.sendJson(res, 200, { worker });
+        return;
+      }
+
+      // Tasks
+      if (method === 'GET' && pathname === '/api/tasks') {
+        const statusParam = reqUrl.searchParams.get('status') || undefined;
+        const parentTaskId = reqUrl.searchParams.get('parentTaskId') || undefined;
+        const department = reqUrl.searchParams.get('department') || undefined;
+        const tasks = await this.backend.listTasks({
+          status: statusParam ? TaskStatusSchema.parse(statusParam) : undefined,
+          parentTaskId,
+          department
+        });
+        this.sendJson(res, 200, { tasks });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/tasks') {
+        const body = await this.readJsonBody<{
+          kind?: TaskRecord['kind'];
+          parentTaskId?: string | null;
+          title?: string;
+          department?: string;
+          target?: string;
+          minTier?: TaskRecord['minTier'];
+          outputKind?: TaskRecord['outputKind'];
+          brief?: string;
+          brainKeys?: string[];
+          contextBundleRef?: string | null;
+          allowedPaths?: string[];
+          dependsOnTaskIds?: string[];
+          leaseTtlSec?: number;
+          maxRetries?: number;
+          createdBy?: string;
+        }>(req);
+        if (!body.title || !body.department || !body.target || !body.outputKind || body.brief === undefined) {
+          throw new HttpError(400, 'Missing required task fields');
+        }
+        const task = await this.backend.createTask({
+          kind: body.kind,
+          parentTaskId: body.parentTaskId,
+          title: body.title,
+          department: body.department,
+          target: body.target,
+          minTier: body.minTier,
+          outputKind: body.outputKind,
+          brief: body.brief,
+          brainKeys: body.brainKeys,
+          contextBundleRef: body.contextBundleRef,
+          allowedPaths: body.allowedPaths,
+          dependsOnTaskIds: body.dependsOnTaskIds,
+          leaseTtlSec: body.leaseTtlSec,
+          maxRetries: body.maxRetries,
+          createdBy: body.createdBy
+        });
+        this.broadcastDashboard({ type: 'task:updated', task });
+        if (task.status === 'queued') {
+          this.scheduleDispatch();
+        }
+        this.sendJson(res, 201, { task });
+        return;
+      }
+
+      const taskContextMatch = /^\/api\/tasks\/([^/]+)\/context$/.exec(pathname);
+      if (method === 'GET' && taskContextMatch) {
+        const taskId = decodeURIComponent(taskContextMatch[1]);
+        const task = await this.backend.getTask(taskId);
+        if (!task) throw new HttpError(404, `Task not found: ${taskId}`);
+        const bundle = await this.buildContextBundle(task);
+        this.sendJson(res, 200, bundle);
+        return;
+      }
+
+      const taskApproveMatch = /^\/api\/tasks\/([^/]+)\/approve$/.exec(pathname);
+      if (method === 'POST' && taskApproveMatch) {
+        const taskId = decodeURIComponent(taskApproveMatch[1]);
+        const body = await this.readJsonBody<{ approved?: boolean; notes?: string }>(req);
+        if (typeof body.approved !== 'boolean') {
+          throw new HttpError(400, 'approved boolean is required');
+        }
+        const resApprove = await this.backend.approveTask(taskId, body.approved, body.notes);
+        this.broadcastDashboard({ type: 'task:updated', task: resApprove.task });
+        for (const st of resApprove.spawnedSubtasks) {
+          this.broadcastDashboard({ type: 'task:updated', task: st });
+        }
+        for (const bm of resApprove.boardMessages) {
+          this.broadcastDashboard({ type: 'board:message', message: bm });
+        }
+        if (
+          resApprove.task.status === 'queued' ||
+          resApprove.spawnedSubtasks.some((s) => s.status === 'queued')
+        ) {
+          this.scheduleDispatch();
+        }
+        this.sendJson(res, 200, {
+          task: resApprove.task,
+          spawnedSubtasks: resApprove.spawnedSubtasks
+        });
+        return;
+      }
+
+      const taskDeliverMatch = /^\/api\/tasks\/([^/]+)\/deliver$/.exec(pathname);
+      if (method === 'POST' && taskDeliverMatch) {
+        const taskId = decodeURIComponent(taskDeliverMatch[1]);
+        const body = await this.readJsonBody<{
+          workerId?: string;
+          deliverable?: unknown;
+          deliverableRef?: string;
+        }>(req);
+        if (!body.workerId) throw new HttpError(400, 'workerId is required');
+
+        let deliverable: Deliverable;
+        let ref = body.deliverableRef;
+        if (body.deliverable) {
+          deliverable = DeliverableSchema.parse(body.deliverable);
+          if (!ref) {
+            const meta = await this.blobStore.put(
+              JSON.stringify(deliverable),
+              'application/json'
+            );
+            this.rememberBlobContentType(meta.ref, meta.contentType);
+            ref = meta.ref;
+          }
+        } else if (ref) {
+          const rawBuf = await this.blobStore.get(ref);
+          deliverable = DeliverableSchema.parse(JSON.parse(rawBuf.toString('utf8')));
+        } else {
+          throw new HttpError(400, 'deliverable or deliverableRef is required');
+        }
+
+        const result = await this.backend.submitDeliverable(
+          taskId,
+          body.workerId,
+          deliverable,
+          ref
+        );
+        this.broadcastDashboard({ type: 'task:updated', task: result.task });
+        this.broadcastDashboard({ type: 'worker:updated', worker: result.worker });
+        for (const st of result.spawnedSubtasks) {
+          this.broadcastDashboard({ type: 'task:updated', task: st });
+        }
+        for (const bm of result.boardMessages) {
+          this.broadcastDashboard({ type: 'board:message', message: bm });
+        }
+        this.scheduleDispatch();
+        this.sendJson(res, 200, {
+          task: result.task,
+          worker: result.worker,
+          quarantined: result.quarantined,
+          spawnedSubtasks: result.spawnedSubtasks,
+          escalated: result.escalated
+        });
+        return;
+      }
+
+      const taskFailMatch = /^\/api\/tasks\/([^/]+)\/fail$/.exec(pathname);
+      if (method === 'POST' && taskFailMatch) {
+        const taskId = decodeURIComponent(taskFailMatch[1]);
+        const body = await this.readJsonBody<{ workerId?: string; reason?: string }>(req);
+        if (!body.workerId) throw new HttpError(400, 'workerId is required');
+        const result = await this.backend.failTask(
+          taskId,
+          body.workerId,
+          body.reason ?? 'Worker reported failure'
+        );
+        this.broadcastDashboard({ type: 'task:updated', task: result.task });
+        this.broadcastDashboard({ type: 'worker:updated', worker: result.worker });
+        for (const bm of result.boardMessages) {
+          this.broadcastDashboard({ type: 'board:message', message: bm });
+        }
+        this.scheduleDispatch();
+        this.sendJson(res, 200, {
+          task: result.task,
+          worker: result.worker,
+          quarantined: result.quarantined,
+          escalated: result.escalated
+        });
+        return;
+      }
+
+      const taskVerifyMatch = /^\/api\/tasks\/([^/]+)\/verify$/.exec(pathname);
+      if (method === 'POST' && taskVerifyMatch) {
+        const taskId = decodeURIComponent(taskVerifyMatch[1]);
+        const body = await this.readJsonBody<{ passed?: boolean; notes?: string }>(req);
+        if (typeof body.passed !== 'boolean') {
+          throw new HttpError(400, 'passed boolean is required');
+        }
+        const result = await this.backend.verifyTask(taskId, body.passed, body.notes);
+        this.broadcastDashboard({ type: 'task:updated', task: result.task });
+        if (result.worker) {
+          this.broadcastDashboard({ type: 'worker:updated', worker: result.worker });
+        }
+        for (const st of result.promotedSubtasks) {
+          this.broadcastDashboard({ type: 'task:updated', task: st });
+        }
+        for (const bm of result.boardMessages) {
+          this.broadcastDashboard({ type: 'board:message', message: bm });
+        }
+        if (result.promotedSubtasks.length > 0) {
+          this.scheduleDispatch();
+        }
+        this.sendJson(res, 200, {
+          task: result.task,
+          worker: result.worker,
+          quarantined: result.quarantined
+        });
+        return;
+      }
+
+      const taskGetMatch = /^\/api\/tasks\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && taskGetMatch) {
+        const taskId = decodeURIComponent(taskGetMatch[1]);
+        const task = await this.backend.getTask(taskId);
+        if (!task) throw new HttpError(404, `Task not found: ${taskId}`);
+        let deliverable: Deliverable | undefined;
+        if (task.deliverableRef) {
+          try {
+            const buf = await this.blobStore.get(task.deliverableRef);
+            deliverable = DeliverableSchema.parse(JSON.parse(buf.toString('utf8')));
+          } catch {
+            // optional
+          }
+        }
+        this.sendJson(res, 200, deliverable ? { task, deliverable } : { task });
+        return;
+      }
+
+      // Brain
+      if (method === 'GET' && pathname === '/api/brain') {
+        const docs = await this.backend.listBrainDocs();
+        this.sendJson(res, 200, { docs });
+        return;
+      }
+
+      const brainKeyMatch = /^\/api\/brain\/(.+)$/.exec(pathname);
+      if (brainKeyMatch) {
+        const key = decodeURIComponent(brainKeyMatch[1]);
+        if (method === 'GET') {
+          const doc = await this.backend.getBrainDoc(key);
+          if (!doc) throw new HttpError(404, `Brain doc not found: ${key}`);
+          this.sendJson(res, 200, { doc });
+          return;
+        }
+        if (method === 'PUT') {
+          const body = await this.readJsonBody<{ content?: string; updatedBy?: string }>(req);
+          if (typeof body.content !== 'string') {
+            throw new HttpError(400, 'content string is required');
+          }
+          const doc = await this.backend.putBrainDoc(key, body.content, body.updatedBy ?? 'cto');
+          this.broadcastDashboard({ type: 'brain:updated', doc });
+          this.sendJson(res, 200, { doc });
+          return;
+        }
+      }
+
+      // Board
+      if (method === 'GET' && pathname === '/api/board') {
+        const room = reqUrl.searchParams.get('room') || undefined;
+        const limitRaw = reqUrl.searchParams.get('limit');
+        const limit = limitRaw ? Number(limitRaw) : undefined;
+        const messages = await this.backend.listBoardMessages({ room, limit });
+        this.sendJson(res, 200, { messages });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/board') {
+        const body = await this.readJsonBody<{
+          room?: string;
+          author?: string;
+          kind?: 'chat' | 'dispatch' | 'deliverable' | 'verification' | 'escalation' | 'approval';
+          body?: string;
+          taskId?: string | null;
+          deliverableRef?: string | null;
+        }>(req);
+        if (!body.author || typeof body.body !== 'string') {
+          throw new HttpError(400, 'author and body are required');
+        }
+        const message = await this.backend.postBoardMessage({
+          room: body.room,
+          author: body.author,
+          kind: body.kind,
+          body: body.body,
+          taskId: body.taskId,
+          deliverableRef: body.deliverableRef
+        });
+        this.broadcastDashboard({ type: 'board:message', message });
+        this.sendJson(res, 201, { message });
+        return;
+      }
+
+      // Blobs
+      if (method === 'POST' && pathname === '/api/blobs') {
+        const rawBuf = await this.readBodyBuffer(req, 25 * 1024 * 1024);
+        const contentType = req.headers['content-type'] || 'application/octet-stream';
+        const meta = await this.blobStore.put(rawBuf, contentType);
+        this.rememberBlobContentType(meta.ref, meta.contentType);
+        this.sendJson(res, 201, meta);
+        return;
+      }
+
+      const blobGetMatch = /^\/api\/blobs\/(.+)$/.exec(pathname);
+      if (method === 'GET' && blobGetMatch) {
+        const rawRef = decodeURIComponent(blobGetMatch[1]);
+        let normRef: string;
+        try {
+          normRef = normalizeBlobRef(rawRef);
+        } catch {
+          throw new HttpError(400, `Invalid blob ref: ${rawRef}`);
+        }
+        const exists = await this.blobStore.exists(normRef);
+        if (!exists) throw new HttpError(404, `Blob not found: ${normRef}`);
+        const buf = await this.blobStore.get(normRef);
+        let contentType = this.blobContentTypes.get(normRef);
+        if (!contentType) {
+          const trimmed = buf.toString('utf8').trimStart();
+          if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            try {
+              JSON.parse(trimmed);
+              contentType = 'application/json; charset=utf-8';
+            } catch {
+              contentType = 'application/octet-stream';
+            }
+          } else {
+            contentType = 'application/octet-stream';
+          }
+        }
+        res.writeHead(200, {
+          'Content-Type': contentType,
+          'Content-Length': String(buf.byteLength),
+          'Access-Control-Allow-Origin': '*'
+        });
+        res.end(buf);
+        return;
+      }
+
+      // Web-Relay
+      if (method === 'GET' && pathname === '/api/relay/pending') {
+        const [leasedTasks, workers] = await Promise.all([
+          this.backend.listTasks({ status: 'leased' }),
+          this.backend.listWorkers()
+        ]);
+        const workerMap = new Map(workers.map((w) => [w.id, w]));
+        const items: Array<{
+          task: TaskRecord;
+          worker: WorkerProfile;
+          compiledPrompt: string;
+          contextBundle: ContextBundle;
+        }> = [];
+
+        for (const task of leasedTasks) {
+          if (!task.assignedWorkerId) continue;
+          const worker = workerMap.get(task.assignedWorkerId);
+          if (!worker || worker.provider !== 'web-relay') continue;
+          const existingResp = await this.backend.getRelayResponse(task.id);
+          if (existingResp) continue;
+
+          const contextBundle = await this.buildContextBundle(task);
+          const compiledPrompt = compileContextPrompt(task, contextBundle);
+          items.push({ task, worker, compiledPrompt, contextBundle });
+        }
+
+        this.sendJson(res, 200, { items });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/relay/submit') {
+        const body = await this.readJsonBody(req);
+        const parsed = RelaySubmissionSchema.parse(body);
+        await this.backend.saveRelayResponse(parsed.taskId, parsed.workerId, parsed.rawText);
+        const ws = this.workerSockets.get(parsed.workerId);
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          this.sendWorkerMsg(ws, {
+            type: 'relay:response',
+            taskId: parsed.taskId,
+            rawText: parsed.rawText
+          });
+        }
+        this.sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      const relayResultMatch = /^\/api\/relay\/result\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && relayResultMatch) {
+        const taskId = decodeURIComponent(relayResultMatch[1]);
+        const rec = await this.backend.getRelayResponse(taskId);
+        if (!rec) {
+          this.sendJson(res, 200, { ready: false });
+        } else {
+          this.sendJson(res, 200, { ready: true, rawText: rec.rawText });
+        }
+        return;
+      }
+
+      throw new HttpError(404, `Route not found: ${method} ${pathname}`);
+    } catch (err) {
+      if (err instanceof HttpError) {
+        this.sendJson(res, err.status, { error: err.message });
+        return;
+      }
+      if (err && typeof err === 'object' && 'name' in err && err.name === 'ZodError') {
+        this.sendJson(res, 400, { error: (err as Error).message });
+        return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      const status = message.includes('not found') ? 404 : 400;
+      this.sendJson(res, status, { error: message });
+    }
+  }
+
+  private serveStaticDashboard(pathname: string, res: ServerResponse): void {
+    const indexPath = path.join(this.dashboardDistDir, 'index.html');
+    if (!existsSync(indexPath)) {
+      this.sendJson(res, 404, {
+        error: `Dashboard build not found at ${this.dashboardDistDir}. Run npm run build first.`
+      });
+      return;
+    }
+
+    const cleanRel = pathname.replace(/^\/+/, '');
+    const candidate = path.resolve(this.dashboardDistDir, cleanRel || 'index.html');
+    const distRootWithSep = `${path.resolve(this.dashboardDistDir)}${path.sep}`;
+
+    let targetFile = indexPath;
+    if (
+      cleanRel &&
+      (candidate === path.resolve(this.dashboardDistDir) || candidate.startsWith(distRootWithSep)) &&
+      existsSync(candidate)
+    ) {
+      try {
+        if (lstatSync(candidate).isFile()) {
+          targetFile = candidate;
+        }
+      } catch {
+        targetFile = indexPath;
+      }
+    }
+
+    const ext = path.extname(targetFile).toLowerCase();
+    const contentType = MIME_TYPES[ext] ?? 'application/octet-stream';
+    const data = readFileSync(targetFile);
+    res.writeHead(200, {
+      'Content-Type': contentType,
+      'Content-Length': String(data.byteLength)
+    });
+    res.end(data);
+  }
+}
