@@ -6,11 +6,17 @@ import type {
   WorkerRole,
   WorkerStatus
 } from '@self-engine/protocol';
-import { unquarantineWorker } from '../api';
+import { unquarantineWorker, type AuthUser } from '../api';
+import { JoinSeatModal } from './JoinSeatModal';
 
 interface RosterTabProps {
   workers: WorkerProfile[];
   departments: Department[];
+  user: AuthUser | null;
+  browserSeat: WorkerProfile | null;
+  onSeatJoined: (worker: WorkerProfile) => Promise<void> | void;
+  onLeaveSeat: () => void;
+  onGoToRelay: () => void;
   onRefreshState: () => Promise<void>;
   onNotify: (kind: 'info' | 'error', text: string) => void;
 }
@@ -55,6 +61,11 @@ function formatRelativeTime(iso: string): string {
 export function RosterTab({
   workers,
   departments,
+  user,
+  browserSeat,
+  onSeatJoined,
+  onLeaveSeat,
+  onGoToRelay,
   onRefreshState,
   onNotify
 }: RosterTabProps) {
@@ -65,6 +76,7 @@ export function RosterTab({
   const [roleFilter, setRoleFilter] = useState<WorkerRole | 'all'>('all');
   const [viewMode, setViewMode] = useState<'table' | 'cards'>('table');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [showJoinModal, setShowJoinModal] = useState(false);
 
   const deptNames = useMemo(() => {
     const set = new Set<string>();
@@ -132,6 +144,60 @@ export function RosterTab({
 
   return (
     <div className="tab-stack">
+      <div className="seat-bar">
+        {browserSeat ? (
+          <>
+            <div className="seat-bar-info">
+              <span className={`status-dot dot-${browserSeat.status}`} />
+              <strong>Active Browser Seat: {browserSeat.name}</strong>
+              <span className="badge badge-neutral">{browserSeat.department}</span>
+              <span className={`badge tier-badge-${browserSeat.tier}`}>{browserSeat.tier}</span>
+              <span className={`badge worker-badge-${browserSeat.status}`}>{browserSeat.status}</span>
+            </div>
+            <div className="seat-bar-actions">
+              <button type="button" className="btn btn-primary btn-xs" onClick={onGoToRelay}>
+                Open Web-Relay Inbox
+              </button>
+              <button type="button" className="btn btn-ghost btn-xs" onClick={onLeaveSeat}>
+                Leave Seat
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="seat-bar-info">
+              <strong>Browser Employee Seat</strong>
+              <span className="muted-note">
+                {user
+                  ? `Signed in as ${user.name} — join the Swarm directly from your browser without installing a CLI worker.`
+                  : 'Sign in with Google or Local Dev Sign-In in the header to join as a browser employee.'}
+              </span>
+            </div>
+            <div className="seat-bar-actions">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={!user}
+                title={user ? 'Register a live web-relay browser seat' : 'Sign in first'}
+                onClick={() => setShowJoinModal(true)}
+              >
+                + Join as Employee
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+
+      {showJoinModal && user && (
+        <JoinSeatModal
+          user={user}
+          departments={departments}
+          onClose={() => setShowJoinModal(false)}
+          onJoined={onSeatJoined}
+          onNotify={onNotify}
+        />
+      )}
+
       <div className="roster-summary-bar">
         <div className="stat-card">
           <span className="stat-label">Total Roster</span>

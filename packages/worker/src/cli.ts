@@ -17,7 +17,7 @@ import { MockAdapter } from './adapters/mock.js';
 import { OpenAICompatAdapter } from './adapters/openai-compat.js';
 import type { WorkerAdapter } from './adapters/types.js';
 import { WebRelayAdapter } from './adapters/web-relay.js';
-import { WorkerRunner } from './runner.js';
+import { WorkerRunner, type WorkerTransportMode } from './runner.js';
 
 export const AuthDataSchema = z.object({
   hubUrl: z.string().min(1),
@@ -294,6 +294,8 @@ export interface ResolvedJoinOptions {
   tier: CapabilityTier;
   baseUrl?: string;
   apiKey?: string;
+  transport: WorkerTransportMode;
+  pollIntervalMs: number;
   saved: AuthData | null;
 }
 
@@ -327,6 +329,20 @@ export function resolveJoinOptions(flags: Record<string, string | boolean>): Res
 
   const tier: CapabilityTier = CapabilityTierSchema.parse(strFlag(flags, 'tier') ?? 'standard');
 
+  const transportRaw = strFlag(flags, 'transport') ?? 'auto';
+  if (transportRaw !== 'auto' && transportRaw !== 'ws' && transportRaw !== 'http') {
+    throw new Error(`Invalid --transport "${transportRaw}". Expected one of: auto, ws, http`);
+  }
+  const pollMsRaw = strFlag(flags, 'poll-ms');
+  let pollIntervalMs = 2500;
+  if (pollMsRaw !== undefined) {
+    const parsed = Number(pollMsRaw);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      throw new Error(`Invalid --poll-ms "${pollMsRaw}". Expected a positive number of milliseconds.`);
+    }
+    pollIntervalMs = Math.floor(parsed);
+  }
+
   return {
     hubUrl,
     token,
@@ -341,6 +357,8 @@ export function resolveJoinOptions(flags: Record<string, string | boolean>): Res
     tier,
     baseUrl: strFlag(flags, 'base-url'),
     apiKey: strFlag(flags, 'api-key'),
+    transport: transportRaw,
+    pollIntervalMs,
     saved
   };
 }
@@ -370,9 +388,11 @@ async function handleJoin(flags: Record<string, string | boolean>): Promise<void
     provider: opts.provider,
     model: opts.model,
     adapter,
+    transport: opts.transport,
+    pollIntervalMs: opts.pollIntervalMs,
     onRegistered: (w) => {
       console.log(
-        `[worker] registered id=${w.id} name=${w.name} dept=${w.department} roles=${w.roles.join(',')} tier=${w.tier} provider=${w.provider}`
+        `[worker] registered id=${w.id} name=${w.name} dept=${w.department} roles=${w.roles.join(',')} tier=${w.tier} provider=${w.provider} transport=${runner.transportMode}`
       );
     },
     onTaskStart: (t) => {
@@ -460,6 +480,7 @@ function printUsage(): void {
       '              [--roles engineer,qa] [--tier light|standard|frontier]',
       '              [--adapter gemini-api|gemini-cli|openai-compat|web-relay|mock]',
       '              [--provider <provider>] [--model <model>] [--base-url <url>] [--api-key <key>]',
+      '              [--transport auto|ws|http] [--poll-ms <ms>]',
       '  profiles    List saved credential profiles in ~/.self-engine/profiles/',
       '  mcp-config  [--profile <name>] [--hub <url>] [--token <token>] [--repo <path>]'
     ].join('\n')

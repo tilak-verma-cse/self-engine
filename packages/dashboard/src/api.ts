@@ -15,10 +15,12 @@ import type {
   TaskRecord,
   WorkflowPack,
   WorkflowPackId,
-  WorkerProfile
+  WorkerProfile,
+  WorkerRole
 } from '@self-engine/protocol';
 
 const TOKEN_STORAGE_KEY = 'se_auth_token';
+const HUB_URL_STORAGE_KEY = 'se_hub_url';
 
 export interface AuthUser {
   id?: string;
@@ -57,7 +59,7 @@ export interface BlobFetchResult {
   json: unknown | null;
 }
 
-export type WsConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'offline';
+export type WsConnectionStatus = 'ws' | 'http' | 'connecting' | 'offline';
 
 export class ApiError extends Error {
   status: number;
@@ -103,6 +105,39 @@ export function setStoredToken(token: string | null): void {
   }
 }
 
+export function normalizeHubUrl(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
+export function getHubUrl(): string {
+  try {
+    const raw = window.localStorage.getItem(HUB_URL_STORAGE_KEY);
+    return raw ? normalizeHubUrl(raw) : '';
+  } catch {
+    return '';
+  }
+}
+
+export function setHubUrl(url: string | null): string {
+  const normalized = url ? normalizeHubUrl(url) : '';
+  try {
+    if (normalized) {
+      window.localStorage.setItem(HUB_URL_STORAGE_KEY, normalized);
+    } else {
+      window.localStorage.removeItem(HUB_URL_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors in restricted contexts
+  }
+  return normalized;
+}
+
+function buildApiUrl(path: string): string {
+  const base = getHubUrl();
+  if (!base) return path;
+  return `${base}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
 export function captureOAuthTokenFromUrl(): string | null {
   try {
     const url = new URL(window.location.href);
@@ -130,7 +165,7 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(buildApiUrl(path), {
     ...init,
     headers,
     credentials: 'include'
@@ -281,6 +316,52 @@ export function unquarantineWorker(workerId: string): Promise<{ worker: WorkerPr
   );
 }
 
+export interface RegisterWorkerPayload {
+  name: string;
+  deviceId?: string;
+  ownerLabel?: string;
+  ownerEmail?: string | null;
+  avatarUrl?: string | null;
+  department: string;
+  roles: WorkerRole[];
+  tier?: CapabilityTier;
+  provider: string;
+  model?: string;
+  maxContextTokens?: number;
+}
+
+export function registerWorker(
+  payload: RegisterWorkerPayload
+): Promise<{ worker: WorkerProfile }> {
+  return apiFetch<{ worker: WorkerProfile }>('/api/workers/register', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+}
+
+export function heartbeatWorker(
+  workerId: string,
+  activeTaskId?: string | null
+): Promise<{ worker: WorkerProfile }> {
+  return apiFetch<{ worker: WorkerProfile }>(
+    `/api/workers/${encodeURIComponent(workerId)}/heartbeat`,
+    {
+      method: 'POST',
+      body: JSON.stringify(activeTaskId !== undefined ? { activeTaskId } : {})
+    }
+  );
+}
+
+export function claimNextTask(workerId: string): Promise<{ task: TaskRecord | null }> {
+  return apiFetch<{ task: TaskRecord | null }>(
+    `/api/workers/${encodeURIComponent(workerId)}/claim`,
+    {
+      method: 'POST',
+      body: JSON.stringify({})
+    }
+  );
+}
+
 export function fetchTaskDetail(
   taskId: string
 ): Promise<{ task: TaskRecord; deliverable?: Deliverable | null }> {
@@ -350,7 +431,7 @@ export async function fetchBlob(ref: string): Promise<BlobFetchResult> {
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
   }
-  const res = await fetch(`/api/blobs/${encodeURIComponent(ref)}`, {
+  const res = await fetch(buildApiUrl(`/api/blobs/${encodeURIComponent(ref)}`), {
     headers,
     credentials: 'include'
   });
@@ -386,17 +467,39 @@ export function fetchRelayPending(): Promise<{ items: RelayPendingItem[] }> {
   return apiFetch<{ items: RelayPendingItem[] }>('/api/relay/pending');
 }
 
-export function submitRelayResponse(payload: RelaySubmission): Promise<{ ok: boolean }> {
-  return apiFetch<{ ok: boolean }>('/api/relay/submit', {
-    method: 'POST',
-    body: JSON.stringify(payload)
-  });
+export function submitRelayResponse(
+  payload: RelaySubmission
+): Promise<{ ok: boolean; completedDirectly?: boolean; deliverableRef?: string }> {
+  return apiFetch<{ ok: boolean; completedDirectly?: boolean; deliverableRef?: string }>(
+    '/api/relay/submit',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    }
+  );
 }
 
 export interface DashboardWsHandlers {
-  onStatus: (status: WsConnectionStatus) => void;
+  onStatus: (status: 'connecting' | 'ws' | 'offline') => void;
   onEvent: (event: DashboardEventMsg) => void;
   onError?: (message: string) => void;
+}
+
+function buildWsUrl(token: string | null): string {
+  const qs = token ? `?token=${encodeURIComponent(token)}` : '';
+  const customHub = getHubUrl();
+  if (customHub) {
+    try {
+      const parsed = new URL(customHub);
+      const wsProto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+      const basePath = parsed.pathname.replace(/\/+$/, '');
+      return `${wsProto}//${parsed.host}${basePath}/ws/dashboard${qs}`;
+    } catch {
+      // fall through to window.location
+    }
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws/dashboard${qs}`;
 }
 
 export function connectDashboardWs(handlers: DashboardWsHandlers): () => void {
@@ -408,12 +511,11 @@ export function connectDashboardWs(handlers: DashboardWsHandlers): () => void {
 
   const openSocket = () => {
     if (closed) return;
-    handlers.onStatus(attempt === 0 ? 'connecting' : 'reconnecting');
+    if (attempt === 0) {
+      handlers.onStatus('connecting');
+    }
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const token = getStoredToken();
-    const qs = token ? `?token=${encodeURIComponent(token)}` : '';
-    const url = `${proto}//${window.location.host}/ws/dashboard${qs}`;
+    const url = buildWsUrl(getStoredToken());
 
     try {
       socket = new WebSocket(url);
@@ -429,7 +531,7 @@ export function connectDashboardWs(handlers: DashboardWsHandlers): () => void {
       }
       hasConnectedOnce = true;
       attempt = 0;
-      handlers.onStatus('connected');
+      handlers.onStatus('ws');
     };
 
     socket.onmessage = (ev) => {
@@ -463,7 +565,9 @@ export function connectDashboardWs(handlers: DashboardWsHandlers): () => void {
       handlers.onStatus('offline');
       return;
     }
-    handlers.onStatus('reconnecting');
+    if (hasConnectedOnce) {
+      handlers.onStatus('connecting');
+    }
     const delayMs = Math.min(8000, 500 * Math.pow(1.6, Math.min(attempt, 6)));
     reconnectTimer = window.setTimeout(() => {
       reconnectTimer = null;

@@ -16,6 +16,7 @@ import {
   fetchAuthMe,
   fetchState,
   getSupabaseClient,
+  heartbeatWorker,
   isSupabaseConfigured,
   setGovernance,
   setStoredToken,
@@ -38,6 +39,30 @@ interface ToastMessage {
 }
 
 const MAX_BOARD_MESSAGES = 500;
+const BROWSER_SEAT_STORAGE_KEY = 'se_browser_seat';
+
+function loadStoredBrowserSeat(): WorkerProfile | null {
+  try {
+    const raw = window.localStorage.getItem(BROWSER_SEAT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as WorkerProfile;
+    return parsed && typeof parsed.id === 'string' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveStoredBrowserSeat(seat: WorkerProfile | null): void {
+  try {
+    if (seat) {
+      window.localStorage.setItem(BROWSER_SEAT_STORAGE_KEY, JSON.stringify(seat));
+    } else {
+      window.localStorage.removeItem(BROWSER_SEAT_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function upsertById<T extends { id: string }>(list: T[], item: T): T[] {
   const idx = list.findIndex((x) => x.id === item.id);
@@ -49,9 +74,12 @@ function upsertById<T extends { id: string }>(list: T[], item: T): T[] {
 
 export function App() {
   const [activeTab, setActiveTab] = useState<TabKey>('org');
-  const [wsStatus, setWsStatus] = useState<WsConnectionStatus>('connecting');
+  const [wsRawStatus, setWsRawStatus] = useState<'connecting' | 'ws' | 'offline'>('connecting');
+  const [httpHealthy, setHttpHealthy] = useState<boolean | null>(null);
+  const [hubEpoch, setHubEpoch] = useState(0);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
+  const [browserSeat, setBrowserSeat] = useState<WorkerProfile | null>(() => loadStoredBrowserSeat());
 
   const [project, setProject] = useState<ProjectConfig | null>(null);
   const [departments, setDepartments] = useState<Department[]>([]);
@@ -62,6 +90,15 @@ export function App() {
   const [brainDocsMap, setBrainDocsMap] = useState<Record<string, BrainDoc>>({});
   const [taskEventTick, setTaskEventTick] = useState(0);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+
+  const wsStatus: WsConnectionStatus =
+    wsRawStatus === 'ws'
+      ? 'ws'
+      : httpHealthy === true
+        ? 'http'
+        : httpHealthy === false
+          ? 'offline'
+          : 'connecting';
 
   const notify = useCallback((kind: 'info' | 'error', text: string) => {
     const id = Date.now();
@@ -81,11 +118,14 @@ export function App() {
       setMessages(state.messages.slice(-MAX_BOARD_MESSAGES));
       setBrainKeys(state.brainKeys);
       setAuthRequired(false);
+      setHttpHealthy(true);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setAuthRequired(true);
+        setHttpHealthy(true);
         return;
       }
+      setHttpHealthy(false);
       if (!opts?.silent) {
         notify('error', err instanceof Error ? err.message : 'Failed to fetch hub state');
       }
@@ -152,7 +192,7 @@ export function App() {
   // Live Dashboard WebSocket subscription
   useEffect(() => {
     const disconnect = connectDashboardWs({
-      onStatus: setWsStatus,
+      onStatus: setWsRawStatus,
       onEvent: (ev: DashboardEventMsg) => {
         switch (ev.type) {
           case 'snapshot':
@@ -161,6 +201,7 @@ export function App() {
             setTasks(ev.tasks);
             setMessages(ev.messages.slice(-MAX_BOARD_MESSAGES));
             setAuthRequired(false);
+            setHttpHealthy(true);
             break;
           case 'worker:updated':
             setWorkers((prev) => upsertById(prev, ev.worker));
@@ -185,18 +226,49 @@ export function App() {
       }
     });
     return disconnect;
-  }, [user]);
+  }, [user, hubEpoch]);
 
   // Fallback to HTTP polling every 5s when WebSocket is unavailable (e.g. serverless)
   useEffect(() => {
-    if (wsStatus === 'connected') return;
+    if (wsRawStatus === 'ws') return;
     const timer = window.setInterval(() => {
       void refreshState({ silent: true });
     }, 5000);
     return () => {
       window.clearInterval(timer);
     };
-  }, [wsStatus, refreshState]);
+  }, [wsRawStatus, refreshState]);
+
+  // Keep active browser seat synced with latest Hub worker profile
+  useEffect(() => {
+    if (!browserSeat) return;
+    const updated = workers.find((w) => w.id === browserSeat.id);
+    if (updated) {
+      setBrowserSeat(updated);
+      saveStoredBrowserSeat(updated);
+    }
+  }, [workers, browserSeat?.id]);
+
+  // Send 25s heartbeat while browser seat is active
+  const browserSeatId = browserSeat?.id ?? null;
+  const browserSeatTaskId = browserSeat?.activeTaskId ?? null;
+  useEffect(() => {
+    if (!browserSeatId) return;
+    const sendBeat = () => {
+      void heartbeatWorker(browserSeatId, browserSeatTaskId)
+        .then((res) => {
+          setBrowserSeat(res.worker);
+          saveStoredBrowserSeat(res.worker);
+          setWorkers((prev) => upsertById(prev, res.worker));
+        })
+        .catch(() => undefined);
+    };
+    sendBeat();
+    const timer = window.setInterval(sendBeat, 25_000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [browserSeatId, browserSeatTaskId, hubEpoch]);
 
   const handleGovernanceChange = async (mode: GovernanceMode) => {
     try {
@@ -212,6 +284,37 @@ export function App() {
     setUser(nextUser);
     refreshState();
   };
+
+  const handleHubUrlChanged = useCallback(() => {
+    setHttpHealthy(null);
+    setWsRawStatus('connecting');
+    setHubEpoch((n) => n + 1);
+    fetchAuthMe()
+      .then((me) => {
+        setUser(me.authenticated && me.user ? me.user : null);
+      })
+      .catch(() => undefined);
+    void refreshState();
+  }, [refreshState]);
+
+  const handleSeatJoined = useCallback(
+    async (worker: WorkerProfile) => {
+      setBrowserSeat(worker);
+      saveStoredBrowserSeat(worker);
+      setWorkers((prev) => upsertById(prev, worker));
+      await refreshState({ silent: true });
+    },
+    [refreshState]
+  );
+
+  const handleLeaveSeat = useCallback(() => {
+    const name = browserSeat?.name;
+    setBrowserSeat(null);
+    saveStoredBrowserSeat(null);
+    if (name) {
+      notify('info', `Left browser seat "${name}"`);
+    }
+  }, [browserSeat?.name, notify]);
 
   const handleBrainDocLoaded = useCallback((doc: BrainDoc) => {
     setBrainDocsMap((prev) => ({ ...prev, [doc.key]: doc }));
@@ -250,6 +353,7 @@ export function App() {
         stats={headerStats}
         onGovernanceChange={handleGovernanceChange}
         onAuthChanged={handleAuthChanged}
+        onHubUrlChanged={handleHubUrlChanged}
         onNotify={notify}
       />
 
@@ -357,6 +461,11 @@ export function App() {
               <RosterTab
                 workers={workers}
                 departments={departments}
+                user={user}
+                browserSeat={browserSeat}
+                onSeatJoined={handleSeatJoined}
+                onLeaveSeat={handleLeaveSeat}
+                onGoToRelay={() => setActiveTab('relay')}
                 onRefreshState={refreshState}
                 onNotify={notify}
               />
@@ -373,7 +482,16 @@ export function App() {
               />
             )}
             {activeTab === 'relay' && (
-              <WebRelayTab taskEventTick={taskEventTick} onNotify={notify} />
+              <WebRelayTab
+                taskEventTick={taskEventTick}
+                user={user}
+                departments={departments}
+                browserSeat={browserSeat}
+                onSeatJoined={handleSeatJoined}
+                onLeaveSeat={handleLeaveSeat}
+                onRefreshState={refreshState}
+                onNotify={notify}
+              />
             )}
           </>
         )}

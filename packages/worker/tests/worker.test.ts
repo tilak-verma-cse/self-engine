@@ -932,4 +932,188 @@ describe('@self-engine/worker WorkerRunner & CLI auth', () => {
     expect(entry.env.SELF_ENGINE_COORDINATOR_TOKEN).toBe('cto-secret-123');
     expect(entry.env.SELF_ENGINE_REPO_ROOT).toBe(path.resolve('/tmp/my-repo'));
   });
+
+  it('executes full worker lifecycle over HTTPS polling transport (transport: http)', async () => {
+    const task = makeTask({ id: 'http-task-1', outputKind: 'git_patch' });
+    const bundle = makeBundle({ taskId: task.id });
+    let registeredPayload: Record<string, unknown> | null = null;
+    let claimCount = 0;
+    let heartbeatCount = 0;
+    let completedBody: { taskId?: string; deliverableRef?: string; summary?: string } | null = null;
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+
+        if (req.method === 'POST' && req.url === '/api/workers/register') {
+          registeredPayload = body;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              worker: makeWorker({ id: 'w-http-1', name: String(body.name ?? 'http-worker') })
+            })
+          );
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/api/workers/w-http-1/claim') {
+          claimCount++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ task: claimCount === 1 ? task : null }));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/api/workers/w-http-1/heartbeat') {
+          heartbeatCount++;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ worker: makeWorker({ id: 'w-http-1' }) }));
+          return;
+        }
+        if (req.method === 'GET' && req.url === `/api/tasks/${task.id}/context`) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(bundle));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/api/blobs') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ref: 'sha256:http-blob-1' }));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/api/workers/w-http-1/complete') {
+          completedBody = body as { taskId?: string; deliverableRef?: string; summary?: string };
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => server.close(() => resolve())));
+    const port = (server.address() as AddressInfo).port;
+
+    const joinOpts = resolveJoinOptions(
+      parseCliArgs(['join', '--transport', 'http', '--poll-ms', '40']).flags
+    );
+    expect(joinOpts.transport).toBe('http');
+    expect(joinOpts.pollIntervalMs).toBe(40);
+
+    let completedRef: string | null = null;
+    const runner = new WorkerRunner({
+      hubUrl: `http://127.0.0.1:${port}`,
+      name: 'http-worker-1',
+      department: 'backend',
+      roles: ['engineer'],
+      adapter: new MockAdapter(),
+      transport: 'http',
+      pollIntervalMs: 30,
+      heartbeatIntervalMs: 40,
+      onTaskComplete: (_t, ref) => {
+        completedRef = ref;
+      }
+    });
+    cleanups.push(() => runner.stop());
+
+    const worker = await runner.start();
+    expect(worker.id).toBe('w-http-1');
+    expect(runner.transportMode).toBe('http');
+    expect(runner.isConnected).toBe(true);
+    expect(registeredPayload?.['name']).toBe('http-worker-1');
+
+    const deadline = Date.now() + 2000;
+    while ((!completedBody || heartbeatCount === 0) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    expect(completedRef).toBe('sha256:http-blob-1');
+    expect(completedBody?.taskId).toBe(task.id);
+    expect(completedBody?.deliverableRef).toBe('sha256:http-blob-1');
+    expect(heartbeatCount).toBeGreaterThanOrEqual(1);
+    expect(claimCount).toBeGreaterThanOrEqual(1);
+  });
+
+  it('auto-falls back from WS to HTTPS polling when server rejects /ws upgrades', async () => {
+    const task = makeTask({ id: 'fallback-task-1', outputKind: 'spec_doc' });
+    const bundle = makeBundle({ taskId: task.id });
+    let wsUpgradeAttempts = 0;
+    let claimedOnce = false;
+    let completedTaskId: string | null = null;
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        const body = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+
+        if (req.method === 'POST' && req.url === '/api/workers/register') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ worker: makeWorker({ id: 'w-fallback-1' }) }));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/api/workers/w-fallback-1/claim') {
+          const nextTask = claimedOnce ? null : task;
+          claimedOnce = true;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ task: nextTask }));
+          return;
+        }
+        if (req.method === 'GET' && req.url === `/api/tasks/${task.id}/context`) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(bundle));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/api/blobs') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ref: 'sha256:fallback-blob' }));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/api/workers/w-fallback-1/complete') {
+          completedTaskId = String(body.taskId ?? '');
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(404);
+        res.end('Not found');
+      });
+    });
+
+    server.on('upgrade', (_req, socket) => {
+      wsUpgradeAttempts++;
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise((resolve) => server.close(() => resolve())));
+    const port = (server.address() as AddressInfo).port;
+
+    const runner = new WorkerRunner({
+      hubUrl: `http://127.0.0.1:${port}`,
+      name: 'auto-fallback-worker',
+      department: 'backend',
+      roles: ['engineer'],
+      adapter: new MockAdapter(),
+      transport: 'auto',
+      pollIntervalMs: 30,
+      heartbeatIntervalMs: 5000
+    });
+    cleanups.push(() => runner.stop());
+
+    const worker = await runner.start();
+    expect(wsUpgradeAttempts).toBeGreaterThanOrEqual(1);
+    expect(worker.id).toBe('w-fallback-1');
+    expect(runner.transportMode).toBe('http');
+    expect(runner.isConnected).toBe(true);
+
+    const deadline = Date.now() + 2000;
+    while (!completedTaskId && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(completedTaskId).toBe(task.id);
+  });
 });

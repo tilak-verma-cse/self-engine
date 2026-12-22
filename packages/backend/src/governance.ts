@@ -1,4 +1,5 @@
 import {
+  DecompositionPlanSchema,
   matchesGlob,
   meetsMinTier,
   normalizeRepoPath,
@@ -493,4 +494,70 @@ export function compileContextPrompt(task: TaskRecord, bundle: ContextBundle): s
   }
 
   return lines.join('\n');
+}
+
+function stripCodeFence(text: string): string {
+  const trimmed = text.trim();
+  const fenceMatch = /^```(?:[a-zA-Z0-9_-]+)?\s*\n([\s\S]*?)\n```\s*$/.exec(trimmed);
+  return fenceMatch ? fenceMatch[1].trim() : trimmed;
+}
+
+export function parseRawDeliverableText(
+  task: TaskRecord,
+  worker: WorkerProfile,
+  rawText: string
+): Deliverable {
+  const trimmed = rawText.trim();
+  const nowIso = new Date().toISOString();
+
+  if (task.outputKind === 'decomposition_plan') {
+    const unfenced = stripCodeFence(trimmed);
+    let jsonCandidate = unfenced;
+    if (!jsonCandidate.startsWith('{')) {
+      const startIdx = unfenced.indexOf('{');
+      const endIdx = unfenced.lastIndexOf('}');
+      if (startIdx !== -1 && endIdx > startIdx) {
+        jsonCandidate = unfenced.slice(startIdx, endIdx + 1);
+      }
+    }
+    const plan = DecompositionPlanSchema.parse(JSON.parse(jsonCandidate));
+    return {
+      taskId: task.id,
+      workerId: worker.id,
+      workerName: worker.name,
+      outputKind: 'decomposition_plan',
+      summary: plan.summary || `Decomposition plan for ${task.title}`,
+      plan,
+      metadata: { source: 'raw-text' },
+      createdAt: nowIso
+    };
+  }
+
+  if (task.outputKind === 'git_patch') {
+    const unfenced = stripCodeFence(trimmed);
+    const diffIdx = unfenced.indexOf('diff --git ');
+    const patch = diffIdx >= 0 ? unfenced.slice(diffIdx) : unfenced;
+    return {
+      taskId: task.id,
+      workerId: worker.id,
+      workerName: worker.name,
+      outputKind: 'git_patch',
+      summary: `Patch for ${task.title}`,
+      patch,
+      metadata: { source: 'raw-text' },
+      createdAt: nowIso
+    };
+  }
+
+  const firstLine = trimmed.split('\n').find((l) => l.trim().length > 0)?.trim() ?? '';
+  return {
+    taskId: task.id,
+    workerId: worker.id,
+    workerName: worker.name,
+    outputKind: task.outputKind,
+    summary: firstLine.replace(/^#+\s*/, '').slice(0, 140) || `Deliverable for ${task.title}`,
+    content: trimmed,
+    metadata: { source: 'raw-text' },
+    createdAt: nowIso
+  };
 }

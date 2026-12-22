@@ -3,8 +3,11 @@ import type { GovernanceMode, ProjectConfig } from '@self-engine/protocol';
 import {
   devLogin,
   getGoogleAuthUrl,
+  getHubUrl,
+  getStoredToken,
   getSupabaseClient,
   isSupabaseConfigured,
+  setHubUrl,
   setStoredToken,
   type AuthUser,
   type WsConnectionStatus
@@ -23,6 +26,7 @@ interface HeaderProps {
   };
   onGovernanceChange: (mode: GovernanceMode) => Promise<void>;
   onAuthChanged: (user: AuthUser | null) => void;
+  onHubUrlChanged: () => void;
   onNotify: (kind: 'info' | 'error', text: string) => void;
 }
 
@@ -51,6 +55,7 @@ export function Header({
   stats,
   onGovernanceChange,
   onAuthChanged,
+  onHubUrlChanged,
   onNotify
 }: HeaderProps) {
   const [updatingGov, setUpdatingGov] = useState(false);
@@ -58,6 +63,10 @@ export function Header({
   const [devName, setDevName] = useState('Local CEO');
   const [devEmail, setDevEmail] = useState('ceo@localhost');
   const [authBusy, setAuthBusy] = useState(false);
+
+  const [showHubModal, setShowHubModal] = useState(false);
+  const [hubInput, setHubInput] = useState(() => getHubUrl());
+  const [copiedKey, setCopiedKey] = useState<'mcp' | 'worker' | null>(null);
 
   const handleGovernanceClick = async (mode: GovernanceMode) => {
     if (!project || project.governanceMode === mode || updatingGov) return;
@@ -125,6 +134,76 @@ export function Header({
     onNotify('info', 'Signed out');
   };
 
+  const activeHubUrl = getHubUrl();
+  const effectiveHubUrl = activeHubUrl || window.location.origin;
+  const storedToken = getStoredToken();
+
+  const mcpSnippet = JSON.stringify(
+    {
+      mcpServers: {
+        'self-engine': {
+          command: 'npx',
+          args: ['-y', '@self-engine/mcp-server'],
+          env: {
+            SELF_ENGINE_HUB_URL: effectiveHubUrl,
+            SELF_ENGINE_TOKEN: storedToken || '<YOUR_HUB_TOKEN>'
+          }
+        }
+      }
+    },
+    null,
+    2
+  );
+
+  const workerJoinCmd = `self-engine-worker join --hub ${effectiveHubUrl} --name my-worker --dept engineering --role engineer --provider claude --transport auto${
+    storedToken ? ` --token ${storedToken}` : ''
+  }`;
+
+  const handleApplyHubUrl = (e: React.FormEvent) => {
+    e.preventDefault();
+    const saved = setHubUrl(hubInput);
+    setHubInput(saved);
+    onHubUrlChanged();
+    onNotify('info', saved ? `Connected to Hub: ${saved}` : 'Switched to Cloud Hub (same origin)');
+  };
+
+  const handleResetHubUrl = () => {
+    setHubUrl(null);
+    setHubInput('');
+    onHubUrlChanged();
+    onNotify('info', 'Reset to Cloud Hub (same origin)');
+  };
+
+  const handleCopySnippet = async (kind: 'mcp' | 'worker', text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(kind);
+      window.setTimeout(() => {
+        setCopiedKey((curr) => (curr === kind ? null : curr));
+      }, 1800);
+    } catch {
+      onNotify('error', 'Clipboard write failed — copy manually.');
+    }
+  };
+
+  const statusLabel =
+    wsStatus === 'ws'
+      ? 'Live · WS'
+      : wsStatus === 'http'
+        ? 'Live · HTTP'
+        : wsStatus === 'connecting'
+          ? 'Connecting…'
+          : 'Offline';
+
+  const statusTitle =
+    wsStatus === 'ws'
+      ? 'Connected via live WebSocket'
+      : wsStatus === 'http'
+        ? 'Connected via healthy HTTPS polling (serverless mode)'
+        : wsStatus === 'connecting'
+          ? 'Connecting to Hub…'
+          : 'Hub unreachable (HTTP state fetch failed)';
+
   return (
     <header className="top-header">
       <div className="header-left">
@@ -132,7 +211,7 @@ export function Header({
           <div className="brand-logo" aria-hidden="true">SE</div>
           <div>
             <div className="brand-title">
-              Self Engine <span className="version-tag">v0.1</span>
+              Self Engine <span className="version-tag">v1.0.0</span>
             </div>
             <div className="brand-subtitle">
               {project ? project.name : 'Connecting to Hub…'}
@@ -140,10 +219,21 @@ export function Header({
           </div>
         </div>
 
-        <div className={`ws-pill ws-${wsStatus}`} title={`WebSocket status: ${wsStatus}`}>
+        <div className={`ws-pill ws-${wsStatus}`} title={statusTitle}>
           <span className="ws-dot" />
-          <span>WS: {wsStatus}</span>
+          <span>{statusLabel}</span>
         </div>
+
+        <button
+          type="button"
+          className="btn btn-secondary btn-xs"
+          onClick={() => {
+            setHubInput(getHubUrl());
+            setShowHubModal(true);
+          }}
+        >
+          {activeHubUrl ? 'Hub: Custom' : 'Connect Hub / MCP'}
+        </button>
 
         <div className="header-telemetry">
           <span className="telemetry-chip">
@@ -257,6 +347,98 @@ export function Header({
             Cancel
           </button>
         </form>
+      )}
+
+      {showHubModal && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="hub-modal-title">
+          <div className="modal-dialog modal-lg">
+            <div className="modal-header">
+              <div>
+                <h3 id="hub-modal-title">Connect Hub / MCP &amp; Remote Workers</h3>
+                <p className="muted-note">
+                  Point this dashboard at a local Hub (e.g. <code>http://localhost:4777</code>) or
+                  use the Cloud Hub, and copy ready-to-paste MCP / Worker CLI configs.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={() => setShowHubModal(false)}
+                aria-label="Close"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="modal-body">
+              <form onSubmit={handleApplyHubUrl} className="hub-url-form">
+                <label className="field">
+                  <span>Hub Base URL (leave empty for Cloud Hub / same origin)</span>
+                  <div className="hub-url-row">
+                    <input
+                      type="url"
+                      className="input"
+                      placeholder="https://your-hub.vercel.app or http://localhost:4777"
+                      value={hubInput}
+                      onChange={(e) => setHubInput(e.target.value)}
+                    />
+                    <button type="submit" className="btn btn-primary btn-sm">
+                      Apply URL
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={handleResetHubUrl}
+                    >
+                      Reset to Cloud Hub
+                    </button>
+                  </div>
+                </label>
+                <div className="muted-note">
+                  Active Hub: <code>{effectiveHubUrl}</code>
+                </div>
+              </form>
+
+              <div className="snippet-section">
+                <div className="snippet-header">
+                  <span className="meta-label">Antigravity MCP Config (mcp_config.json)</span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    onClick={() => handleCopySnippet('mcp', mcpSnippet)}
+                  >
+                    {copiedKey === 'mcp' ? 'Copied!' : 'Copy JSON'}
+                  </button>
+                </div>
+                <pre className="code-block snippet-pre">{mcpSnippet}</pre>
+              </div>
+
+              <div className="snippet-section">
+                <div className="snippet-header">
+                  <span className="meta-label">Join Remote CLI Worker (--transport auto)</span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    onClick={() => handleCopySnippet('worker', workerJoinCmd)}
+                  >
+                    {copiedKey === 'worker' ? 'Copied!' : 'Copy Command'}
+                  </button>
+                </div>
+                <pre className="code-block snippet-pre">{workerJoinCmd}</pre>
+              </div>
+            </div>
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => setShowHubModal(false)}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </header>
   );

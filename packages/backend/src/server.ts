@@ -27,7 +27,11 @@ import {
 } from '@self-engine/protocol';
 import { normalizeBlobRef, type BlobStore } from '@self-engine/storage';
 import { AuthManager, type AuthUser } from './auth.js';
-import { compileContextPrompt, resolveEffectiveAllowedPaths } from './governance.js';
+import {
+  compileContextPrompt,
+  parseRawDeliverableText,
+  resolveEffectiveAllowedPaths
+} from './governance.js';
 import type { SwarmBackend } from './types.js';
 
 export interface HubServerOptions {
@@ -100,6 +104,7 @@ export class HubServer {
   private dispatchTimer: ReturnType<typeof setInterval> | null = null;
   private reapTimer: ReturnType<typeof setInterval> | null = null;
   private initPromise: Promise<void> | null = null;
+  private lastServerlessReapMs = 0;
   private dispatching = false;
   private dispatchPending = false;
   private reaping = false;
@@ -151,6 +156,24 @@ export class HubServer {
         });
     }
     return this.initPromise;
+  }
+
+  private async reapExpiredLeasesThrottled(projectId?: string): Promise<void> {
+    const now = Date.now();
+    if (now - this.lastServerlessReapMs < 15_000) return;
+    this.lastServerlessReapMs = now;
+    const reaped = await this.backend.reapExpiredLeases(projectId);
+    for (const r of reaped) {
+      const task = await this.backend.getTask(r.taskId);
+      if (task) this.broadcastDashboard({ type: 'task:updated', task });
+      if (r.workerId) {
+        const worker = await this.backend.getWorker(r.workerId);
+        if (worker) this.broadcastDashboard({ type: 'worker:updated', worker });
+      }
+      if (r.escalationMessage) {
+        this.broadcastDashboard({ type: 'board:message', message: r.escalationMessage });
+      }
+    }
   }
 
   public async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -831,6 +854,7 @@ export class HubServer {
       }
 
       if (method === 'GET' && pathname === '/api/state') {
+        await this.reapExpiredLeasesThrottled();
         const snap = await this.backend.getStateSnapshot();
         this.sendJson(res, 200, snap);
         return;
@@ -914,12 +938,13 @@ export class HubServer {
           throw new HttpError(400, 'Missing required worker registration fields');
         }
         const roles = body.roles.map((r) => WorkerRoleSchema.parse(r));
+        const authUser = await this.auth.authenticateRequestAsync(req, reqUrl);
         const worker = await this.backend.registerWorker({
           name: body.name,
           deviceId: body.deviceId,
-          ownerLabel: body.ownerLabel,
-          ownerEmail: body.ownerEmail,
-          avatarUrl: body.avatarUrl,
+          ownerLabel: body.ownerLabel ?? authUser?.name,
+          ownerEmail: body.ownerEmail ?? authUser?.email ?? null,
+          avatarUrl: body.avatarUrl ?? authUser?.avatarUrl ?? null,
           department: body.department,
           roles,
           tier: body.tier,
@@ -964,7 +989,61 @@ export class HubServer {
           this.broadcastDashboard({ type: 'task:updated', task: result.releasedTask });
           this.scheduleDispatch();
         }
-        this.sendJson(res, 200, { worker: result.worker });
+        this.sendJson(res, 200, { ok: true, result, worker: result.worker });
+        return;
+      }
+
+      const workerCompleteMatch = /^\/api\/workers\/([^/]+)\/complete$/.exec(pathname);
+      if (method === 'POST' && workerCompleteMatch) {
+        const workerId = decodeURIComponent(workerCompleteMatch[1]);
+        const body = await this.readJsonBody<{
+          taskId?: string;
+          deliverableRef?: string;
+          summary?: string;
+        }>(req);
+        if (!body.taskId || !body.deliverableRef) {
+          throw new HttpError(400, 'taskId and deliverableRef are required');
+        }
+        const buf = await this.blobStore.get(body.deliverableRef);
+        const deliverable = DeliverableSchema.parse(JSON.parse(buf.toString('utf8')));
+        const result = await this.backend.submitDeliverable(
+          body.taskId,
+          workerId,
+          deliverable,
+          body.deliverableRef
+        );
+        this.broadcastDashboard({ type: 'task:updated', task: result.task });
+        this.broadcastDashboard({ type: 'worker:updated', worker: result.worker });
+        for (const st of result.spawnedSubtasks) {
+          this.broadcastDashboard({ type: 'task:updated', task: st });
+        }
+        for (const bm of result.boardMessages) {
+          this.broadcastDashboard({ type: 'board:message', message: bm });
+        }
+        this.scheduleDispatch();
+        this.sendJson(res, 200, { ok: true, result });
+        return;
+      }
+
+      const workerFailMatch = /^\/api\/workers\/([^/]+)\/fail$/.exec(pathname);
+      if (method === 'POST' && workerFailMatch) {
+        const workerId = decodeURIComponent(workerFailMatch[1]);
+        const body = await this.readJsonBody<{ taskId?: string; reason?: string }>(req);
+        if (!body.taskId) {
+          throw new HttpError(400, 'taskId is required');
+        }
+        const result = await this.backend.failTask(
+          body.taskId,
+          workerId,
+          body.reason ?? 'Worker reported failure'
+        );
+        this.broadcastDashboard({ type: 'task:updated', task: result.task });
+        this.broadcastDashboard({ type: 'worker:updated', worker: result.worker });
+        for (const bm of result.boardMessages) {
+          this.broadcastDashboard({ type: 'board:message', message: bm });
+        }
+        this.scheduleDispatch();
+        this.sendJson(res, 200, { ok: true, result });
         return;
       }
 
@@ -972,6 +1051,7 @@ export class HubServer {
       if (method === 'POST' && workerClaimMatch) {
         const workerId = decodeURIComponent(workerClaimMatch[1]);
         const project = await this.backend.getProject();
+        await this.reapExpiredLeasesThrottled(project.id);
         const task = await this.backend.claimNextTask(project.id, workerId);
         if (task) {
           this.broadcastDashboard({ type: 'task:updated', task });
@@ -1365,8 +1445,43 @@ export class HubServer {
             taskId: parsed.taskId,
             rawText: parsed.rawText
           });
+          this.sendJson(res, 200, { ok: true, completedDirectly: false });
+          return;
         }
-        this.sendJson(res, 200, { ok: true });
+
+        const [task, worker] = await Promise.all([
+          this.backend.getTask(parsed.taskId),
+          this.backend.getWorker(parsed.workerId)
+        ]);
+        if (!task) throw new HttpError(404, `Task not found: ${parsed.taskId}`);
+        if (!worker) throw new HttpError(404, `Worker not found: ${parsed.workerId}`);
+
+        const deliverable = parseRawDeliverableText(task, worker, parsed.rawText);
+        const meta = await this.blobStore.put(JSON.stringify(deliverable), 'application/json');
+        this.rememberBlobContentType(meta.ref, meta.contentType);
+
+        const result = await this.backend.submitDeliverable(
+          parsed.taskId,
+          parsed.workerId,
+          deliverable,
+          meta.ref
+        );
+        this.broadcastDashboard({ type: 'task:updated', task: result.task });
+        this.broadcastDashboard({ type: 'worker:updated', worker: result.worker });
+        for (const st of result.spawnedSubtasks) {
+          this.broadcastDashboard({ type: 'task:updated', task: st });
+        }
+        for (const bm of result.boardMessages) {
+          this.broadcastDashboard({ type: 'board:message', message: bm });
+        }
+        this.scheduleDispatch();
+
+        this.sendJson(res, 200, {
+          ok: true,
+          completedDirectly: true,
+          deliverableRef: meta.ref,
+          result
+        });
         return;
       }
 

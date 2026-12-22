@@ -13,6 +13,8 @@ import {
 import { compilePrompt, parseDeliverableFromText } from './prompt-compiler.js';
 import { RateLimitError, type WorkerAdapter } from './adapters/types.js';
 
+export type WorkerTransportMode = 'auto' | 'ws' | 'http';
+
 export interface WorkerRunnerOptions {
   hubUrl: string;
   token?: string;
@@ -28,6 +30,8 @@ export interface WorkerRunnerOptions {
   model?: string;
   maxContextTokens?: number;
   adapter: WorkerAdapter;
+  transport?: WorkerTransportMode;
+  pollIntervalMs?: number;
   heartbeatIntervalMs?: number;
   reconnectIntervalMs?: number;
   autoReconnect?: boolean;
@@ -74,6 +78,7 @@ export class WorkerRunner {
   readonly wsUrl: string;
 
   private ws: WebSocket | null = null;
+  private activeTransport: 'ws' | 'http' = 'ws';
   private _workerProfile: WorkerProfile | null = null;
   private _workerId: string | null = null;
   private _status: WorkerStatus = 'offline';
@@ -83,6 +88,8 @@ export class WorkerRunner {
   private manualDisconnect = false;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private isPolling = false;
   private activeTaskAbort: AbortController | null = null;
 
   constructor(options: WorkerRunnerOptions) {
@@ -114,8 +121,29 @@ export class WorkerRunner {
     return this._activeTaskId;
   }
 
+  get transportMode(): 'ws' | 'http' {
+    return this.activeTransport;
+  }
+
   get isConnected(): boolean {
+    if (this.activeTransport === 'http') {
+      return !this.stopped && !this.manualDisconnect && this._workerId !== null;
+    }
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  private async postJson<T>(pathname: string, body: unknown, signal?: AbortSignal): Promise<T> {
+    const res = await fetch(`${this.httpBaseUrl}${pathname}`, {
+      method: 'POST',
+      headers: this.authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(body),
+      signal
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`HTTP ${res.status} on ${pathname}: ${text}`);
+    }
+    return (await res.json()) as T;
   }
 
   private authHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -143,6 +171,10 @@ export class WorkerRunner {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
   }
 
   private startHeartbeat(): void {
@@ -151,7 +183,16 @@ export class WorkerRunner {
     }
     const intervalMs = this.options.heartbeatIntervalMs ?? 15_000;
     this.heartbeatTimer = setInterval(() => {
-      if (this._workerId && this.isConnected) {
+      if (!this._workerId || this.stopped || this.manualDisconnect) return;
+      if (this.activeTransport === 'http') {
+        void this.postJson(`/api/workers/${encodeURIComponent(this._workerId)}/heartbeat`, {
+          activeTaskId: this._activeTaskId
+        }).catch((err) => {
+          this.options.onError?.(err instanceof Error ? err : new Error(String(err)));
+        });
+        return;
+      }
+      if (this.isConnected) {
         this.sendWs({
           type: 'worker:heartbeat',
           workerId: this._workerId,
@@ -161,6 +202,22 @@ export class WorkerRunner {
     }, intervalMs);
   }
 
+  private buildRegistrationPayload(): Record<string, unknown> {
+    return {
+      name: this.options.name,
+      deviceId: this.options.deviceId ?? os.hostname(),
+      ownerLabel: this.options.ownerLabel ?? 'local-user',
+      ownerEmail: this.options.ownerEmail ?? null,
+      avatarUrl: this.options.avatarUrl ?? null,
+      department: this.options.department,
+      roles: this.options.roles,
+      tier: this.options.tier ?? 'standard',
+      provider: this.options.provider ?? this.adapter.name,
+      model: this.options.model ?? 'default',
+      maxContextTokens: this.options.maxContextTokens ?? 128_000
+    };
+  }
+
   async start(): Promise<WorkerProfile> {
     this.stopped = false;
     this.manualDisconnect = false;
@@ -168,7 +225,7 @@ export class WorkerRunner {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    return this.connectAndRegister();
+    return this.connectWithTransport();
   }
 
   async reconnect(): Promise<WorkerProfile> {
@@ -176,10 +233,98 @@ export class WorkerRunner {
       this.stopped = false;
     }
     this.manualDisconnect = false;
+    this.clearTimers();
     if (this.ws) {
       await this.closeSocket(false);
     }
-    return this.connectAndRegister();
+    return this.connectWithTransport();
+  }
+
+  private async connectWithTransport(): Promise<WorkerProfile> {
+    const mode = this.options.transport ?? 'auto';
+    if (mode === 'http') {
+      return this.startHttpPolling();
+    }
+    this.activeTransport = 'ws';
+    try {
+      return await this.connectAndRegister();
+    } catch (err) {
+      if (mode === 'auto' && !this.stopped && !this.manualDisconnect) {
+        await this.closeSocket(true);
+        return this.startHttpPolling();
+      }
+      throw err;
+    }
+  }
+
+  private async startHttpPolling(): Promise<WorkerProfile> {
+    this.activeTransport = 'http';
+    await this.closeSocket(true);
+    this.clearTimers();
+
+    const data = await this.postJson<{ worker: WorkerProfile }>(
+      '/api/workers/register',
+      this.buildRegistrationPayload()
+    );
+    const worker = data.worker;
+    this._workerProfile = worker;
+    this._workerId = worker.id;
+    this._status = worker.status;
+    this.startHeartbeat();
+    this.options.onRegistered?.(worker);
+    this.scheduleNextPoll(0);
+    return worker;
+  }
+
+  private scheduleNextPoll(delayMs = this.options.pollIntervalMs ?? 2500): void {
+    if (this.stopped || this.manualDisconnect || this.activeTransport !== 'http') {
+      return;
+    }
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    this.pollTimer = setTimeout(() => {
+      void this.pollOnce();
+    }, delayMs);
+  }
+
+  private async pollOnce(): Promise<void> {
+    if (
+      this.stopped ||
+      this.manualDisconnect ||
+      this.activeTransport !== 'http' ||
+      !this._workerId ||
+      this.isPolling
+    ) {
+      return;
+    }
+    if (this._activeTaskId !== null) {
+      this.scheduleNextPoll();
+      return;
+    }
+
+    this.isPolling = true;
+    let claimed = false;
+    try {
+      const res = await this.postJson<{ task: TaskRecord | null }>(
+        `/api/workers/${encodeURIComponent(this._workerId)}/claim`,
+        {}
+      );
+      if (res.task && !this.stopped && !this.manualDisconnect) {
+        claimed = true;
+        await this.handleTaskDispatch(res.task);
+      }
+    } catch (err) {
+      if (!this.stopped && !this.manualDisconnect) {
+        this.options.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+    } finally {
+      this.isPolling = false;
+      if (!this.stopped && !this.manualDisconnect && this.activeTransport === 'http') {
+        this.scheduleNextPoll(claimed ? 0 : (this.options.pollIntervalMs ?? 2500));
+      }
+    }
   }
 
   async simulateDisconnect(): Promise<void> {
@@ -276,17 +421,7 @@ export class WorkerRunner {
         if (this.ws !== socket || this.stopped) return;
         const regMsg: WorkerToHubMsg = {
           type: 'worker:register',
-          name: this.options.name,
-          deviceId: this.options.deviceId ?? os.hostname(),
-          ownerLabel: this.options.ownerLabel ?? 'local-user',
-          ownerEmail: this.options.ownerEmail ?? null,
-          avatarUrl: this.options.avatarUrl ?? null,
-          department: this.options.department,
-          roles: this.options.roles,
-          tier: this.options.tier ?? 'standard',
-          provider: this.options.provider ?? this.adapter.name,
-          model: this.options.model ?? 'default',
-          maxContextTokens: this.options.maxContextTokens ?? 128_000
+          ...(this.buildRegistrationPayload() as Omit<Extract<WorkerToHubMsg, { type: 'worker:register' }>, 'type'>)
         };
         socket.send(JSON.stringify(regMsg));
       });
@@ -471,13 +606,25 @@ export class WorkerRunner {
 
       this._activeTaskId = null;
       this._status = 'idle';
-      this.sendWs({
-        type: 'task:complete',
-        workerId: this._workerId,
-        taskId: task.id,
-        deliverableRef: blobMeta.ref,
-        summary: deliverable.summary
-      });
+      if (this.activeTransport === 'http') {
+        await this.postJson(
+          `/api/workers/${encodeURIComponent(this._workerId)}/complete`,
+          {
+            taskId: task.id,
+            deliverableRef: blobMeta.ref,
+            summary: deliverable.summary
+          },
+          abortController.signal
+        );
+      } else {
+        this.sendWs({
+          type: 'task:complete',
+          workerId: this._workerId,
+          taskId: task.id,
+          deliverableRef: blobMeta.ref,
+          summary: deliverable.summary
+        });
+      }
       this.options.onTaskComplete?.(task, blobMeta.ref);
     } catch (err) {
       if (abortController.signal.aborted || this.stopped || this.manualDisconnect) {
@@ -487,25 +634,40 @@ export class WorkerRunner {
       this._activeTaskId = null;
       if (err instanceof RateLimitError) {
         this._status = 'cooldown';
-        this.sendWs({
-          type: 'worker:cooldown',
-          workerId: this._workerId,
-          taskId: task.id,
-          retryAfterSec: err.retryAfterSec,
-          reason: err.message
-        });
+        if (this.activeTransport === 'http') {
+          await this.postJson(`/api/workers/${encodeURIComponent(this._workerId)}/cooldown`, {
+            taskId: task.id,
+            retryAfterSec: err.retryAfterSec,
+            reason: err.message
+          }).catch(() => {});
+        } else {
+          this.sendWs({
+            type: 'worker:cooldown',
+            workerId: this._workerId,
+            taskId: task.id,
+            retryAfterSec: err.retryAfterSec,
+            reason: err.message
+          });
+        }
         this.options.onCooldown?.(task, err.retryAfterSec, err.message);
         return;
       }
 
       const reason = err instanceof Error ? err.message : String(err);
       this._status = 'idle';
-      this.sendWs({
-        type: 'task:fail',
-        workerId: this._workerId,
-        taskId: task.id,
-        reason
-      });
+      if (this.activeTransport === 'http') {
+        await this.postJson(`/api/workers/${encodeURIComponent(this._workerId)}/fail`, {
+          taskId: task.id,
+          reason
+        }).catch(() => {});
+      } else {
+        this.sendWs({
+          type: 'task:fail',
+          workerId: this._workerId,
+          taskId: task.id,
+          reason
+        });
+      }
       this.options.onTaskFail?.(task, reason);
     } finally {
       if (this.activeTaskAbort === abortController) {

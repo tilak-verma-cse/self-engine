@@ -1059,4 +1059,241 @@ describe('@self-engine/backend', () => {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
   });
+
+  it('supports full HTTP-only worker lifecycle (register, claim, heartbeat, cooldown, complete, fail)', async () => {
+    const { backend, blobStore } = setupLocal();
+    const hub = new HubServer({ backend, blobStore, port: 0, requireAuth: true });
+    cleanupHubs.push(hub);
+    const { url } = await hub.start();
+
+    const loginRes = await fetch(`${url}/api/auth/dev-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Alice CTO', email: 'alice@example.com' })
+    });
+    const { token } = (await loginRes.json()) as { token: string };
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`
+    };
+
+    await backend.updateGovernance({ mode: 'autonomous' });
+    await backend.createDepartment({ name: 'backend', ownedPaths: ['src/**'] });
+
+    // Register via HTTP without ownerLabel/ownerEmail -> defaults from authenticated user
+    const regRes = await fetch(`${url}/api/workers/register`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: 'http-eng-1',
+        department: 'backend',
+        roles: ['engineer'],
+        tier: 'standard',
+        provider: 'mock'
+      })
+    });
+    expect(regRes.status).toBe(200);
+    const { worker } = (await regRes.json()) as {
+      worker: { id: string; ownerLabel: string; ownerEmail: string | null };
+    };
+    expect(worker.ownerLabel).toBe('Alice CTO');
+    expect(worker.ownerEmail).toBe('alice@example.com');
+
+    // Create 2 tasks
+    const createTask = async (title: string) => {
+      const res = await fetch(`${url}/api/tasks`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          kind: 'subtask',
+          title,
+          department: 'backend',
+          target: '@dept:backend',
+          outputKind: 'spec_doc',
+          brief: title
+        })
+      });
+      return ((await res.json()) as { task: { id: string } }).task;
+    };
+    const t1 = await createTask('HTTP Task 1');
+    const t2 = await createTask('HTTP Task 2');
+
+    // Claim t1
+    const claim1 = await fetch(`${url}/api/workers/${worker.id}/claim`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}'
+    });
+    expect(claim1.status).toBe(200);
+    const claimed1 = (await claim1.json()) as { task: { id: string } | null };
+    expect(claimed1.task?.id).toBe(t1.id);
+
+    // Heartbeat
+    const hbRes = await fetch(`${url}/api/workers/${worker.id}/heartbeat`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ activeTaskId: t1.id })
+    });
+    expect(hbRes.status).toBe(200);
+
+    // Cooldown releases t1 back to queued
+    const cdRes = await fetch(`${url}/api/workers/${worker.id}/cooldown`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ taskId: t1.id, retryAfterSec: 1, reason: '429 test' })
+    });
+    expect(cdRes.status).toBe(200);
+    const cdJson = (await cdRes.json()) as { ok: boolean; worker: { status: string } };
+    expect(cdJson.ok).toBe(true);
+    expect(cdJson.worker.status).toBe('cooldown');
+    expect((await backend.getTask(t1.id))?.status).toBe('queued');
+
+    // Wait for cooldown to expire, then sweep & claim t1 again
+    await new Promise((r) => setTimeout(r, 1100));
+    await backend.sweepExpiredCooldowns();
+
+    const claim2 = await fetch(`${url}/api/workers/${worker.id}/claim`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}'
+    });
+    const claimed2 = (await claim2.json()) as { task: { id: string } | null };
+    expect(claimed2.task?.id).toBe(t1.id);
+
+    // Upload deliverable blob and complete via HTTP
+    const deliv: Deliverable = {
+      taskId: t1.id,
+      workerId: worker.id,
+      workerName: 'http-eng-1',
+      outputKind: 'spec_doc',
+      summary: 'Done over HTTP',
+      content: '# Spec\nAll good.',
+      metadata: {},
+      createdAt: new Date().toISOString()
+    };
+    const blobRes = await fetch(`${url}/api/blobs`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify(deliv)
+    });
+    const blobMeta = (await blobRes.json()) as { ref: string };
+
+    const completeRes = await fetch(`${url}/api/workers/${worker.id}/complete`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ taskId: t1.id, deliverableRef: blobMeta.ref, summary: 'Done over HTTP' })
+    });
+    expect(completeRes.status).toBe(200);
+    const completeJson = (await completeRes.json()) as {
+      ok: boolean;
+      result: { task: { status: string } };
+    };
+    expect(completeJson.ok).toBe(true);
+    expect(completeJson.result.task.status).toBe('verified');
+
+    // Claim t2 and fail via HTTP
+    const claim3 = await fetch(`${url}/api/workers/${worker.id}/claim`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}'
+    });
+    const claimed3 = (await claim3.json()) as { task: { id: string } | null };
+    expect(claimed3.task?.id).toBe(t2.id);
+
+    const failRes = await fetch(`${url}/api/workers/${worker.id}/fail`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ taskId: t2.id, reason: 'Simulated HTTP failure' })
+    });
+    expect(failRes.status).toBe(200);
+    const failJson = (await failRes.json()) as { ok: boolean };
+    expect(failJson.ok).toBe(true);
+  });
+
+  it('completes a decomposition_plan mission directly via POST /api/relay/submit without WebSocket', async () => {
+    const { backend, blobStore } = setupLocal();
+    const hub = new HubServer({ backend, blobStore, port: 0 });
+    cleanupHubs.push(hub);
+    const { url } = await hub.start();
+
+    await backend.updateGovernance({ mode: 'autonomous' });
+    await backend.createDepartment({ name: 'backend', ownedPaths: ['src/**'] });
+
+    // Register a web-relay manager without opening any WebSocket
+    const regRes = await fetch(`${url}/api/workers/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'browser-mgr',
+        department: 'backend',
+        roles: ['manager'],
+        tier: 'frontier',
+        provider: 'web-relay'
+      })
+    });
+    const { worker } = (await regRes.json()) as { worker: { id: string } };
+
+    const taskRes = await fetch(`${url}/api/tasks`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'mission',
+        title: 'Serverless Mission',
+        department: 'backend',
+        target: '@mgr:backend',
+        minTier: 'frontier',
+        outputKind: 'decomposition_plan',
+        brief: 'Decompose work'
+      })
+    });
+    const { task } = (await taskRes.json()) as { task: { id: string } };
+
+    // Claim via HTTP
+    const claimRes = await fetch(`${url}/api/workers/${worker.id}/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    expect(((await claimRes.json()) as { task: { id: string } | null }).task?.id).toBe(task.id);
+
+    // Submit raw decomposition_plan JSON via POST /api/relay/submit (no WS)
+    const rawPlan = [
+      '```json',
+      JSON.stringify({
+        summary: '2-part serverless plan',
+        subtasks: [
+          {
+            localId: 's1',
+            title: 'Implement endpoint',
+            target: '@dept:backend',
+            minTier: 'standard',
+            outputKind: 'git_patch',
+            brief: 'Add route',
+            allowedPaths: ['src/**'],
+            dependsOn: [],
+            files: []
+          }
+        ]
+      }),
+      '```'
+    ].join('\n');
+
+    const relayRes = await fetch(`${url}/api/relay/submit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskId: task.id, workerId: worker.id, rawText: rawPlan })
+    });
+    expect(relayRes.status).toBe(200);
+    const relayJson = (await relayRes.json()) as {
+      ok: boolean;
+      completedDirectly: boolean;
+      deliverableRef: string;
+      result: { task: { status: string }; spawnedSubtasks: Array<{ title: string }> };
+    };
+    expect(relayJson.ok).toBe(true);
+    expect(relayJson.completedDirectly).toBe(true);
+    expect(relayJson.deliverableRef).toBeTruthy();
+    expect(relayJson.result.task.status).toBe('verified');
+    expect(relayJson.result.spawnedSubtasks.map((s) => s.title)).toEqual(['Implement endpoint']);
+  });
 });

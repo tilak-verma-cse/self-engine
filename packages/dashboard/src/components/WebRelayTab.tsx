@@ -1,21 +1,44 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { Department, WorkerProfile } from '@self-engine/protocol';
 import {
+  claimNextTask,
   fetchRelayPending,
   submitRelayResponse,
+  type AuthUser,
   type RelayPendingItem
 } from '../api';
+import { JoinSeatModal } from './JoinSeatModal';
 
 interface WebRelayTabProps {
   taskEventTick: number;
+  user: AuthUser | null;
+  departments: Department[];
+  browserSeat: WorkerProfile | null;
+  onSeatJoined: (worker: WorkerProfile) => Promise<void> | void;
+  onLeaveSeat: () => void;
+  onRefreshState: () => Promise<void>;
   onNotify: (kind: 'info' | 'error', text: string) => void;
 }
 
-export function WebRelayTab({ taskEventTick, onNotify }: WebRelayTabProps) {
+export function WebRelayTab({
+  taskEventTick,
+  user,
+  departments,
+  browserSeat,
+  onSeatJoined,
+  onLeaveSeat,
+  onRefreshState,
+  onNotify
+}: WebRelayTabProps) {
   const [items, setItems] = useState<RelayPendingItem[]>([]);
   const [loading, setLoading] = useState(false);
+  const [claiming, setClaiming] = useState(false);
+  const [autoClaim, setAutoClaim] = useState(false);
+  const [showJoinModal, setShowJoinModal] = useState(false);
   const [responses, setResponses] = useState<Record<string, string>>({});
   const [copiedTaskId, setCopiedTaskId] = useState<string | null>(null);
   const [submittingId, setSubmittingId] = useState<string | null>(null);
+  const claimingRef = useRef(false);
 
   const loadPending = useCallback(async () => {
     setLoading(true);
@@ -32,6 +55,45 @@ export function WebRelayTab({ taskEventTick, onNotify }: WebRelayTabProps) {
   useEffect(() => {
     loadPending();
   }, [loadPending, taskEventTick]);
+
+  const handleClaimNext = useCallback(
+    async (silentIfEmpty = false) => {
+      if (!browserSeat || claimingRef.current) return;
+      claimingRef.current = true;
+      setClaiming(true);
+      try {
+        const res = await claimNextTask(browserSeat.id);
+        if (res.task) {
+          onNotify('info', `Claimed task "${res.task.title}"`);
+          await Promise.all([onRefreshState(), loadPending()]);
+        } else if (!silentIfEmpty) {
+          onNotify('info', `No matching queued tasks available for ${browserSeat.name} right now.`);
+        }
+      } catch (err) {
+        if (!silentIfEmpty) {
+          onNotify('error', err instanceof Error ? err.message : 'Failed to claim next task');
+        }
+      } finally {
+        claimingRef.current = false;
+        setClaiming(false);
+      }
+    },
+    [browserSeat, loadPending, onNotify, onRefreshState]
+  );
+
+  // Optional Auto-Claim loop when browser seat is idle
+  useEffect(() => {
+    if (!autoClaim || !browserSeat || browserSeat.status !== 'idle' || browserSeat.activeTaskId) {
+      return;
+    }
+    void handleClaimNext(true);
+    const timer = window.setInterval(() => {
+      void handleClaimNext(true);
+    }, 5000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [autoClaim, browserSeat, handleClaimNext, taskEventTick]);
 
   const handleCopyPrompt = async (taskId: string, prompt: string) => {
     try {
@@ -64,7 +126,7 @@ export function WebRelayTab({ taskEventTick, onNotify }: WebRelayTabProps) {
         return next;
       });
       onNotify('info', `Submitted web-relay response for "${item.task.title}"`);
-      await loadPending();
+      await Promise.all([loadPending(), onRefreshState()]);
     } catch (err) {
       onNotify('error', err instanceof Error ? err.message : 'Failed to submit relay response');
     } finally {
@@ -74,6 +136,75 @@ export function WebRelayTab({ taskEventTick, onNotify }: WebRelayTabProps) {
 
   return (
     <div className="tab-stack">
+      <div className="seat-bar">
+        {browserSeat ? (
+          <>
+            <div className="seat-bar-info">
+              <span className={`status-dot dot-${browserSeat.status}`} />
+              <strong>Active Browser Seat: {browserSeat.name}</strong>
+              <span className="badge badge-neutral">{browserSeat.department}</span>
+              <span className={`badge tier-badge-${browserSeat.tier}`}>{browserSeat.tier}</span>
+              <span className={`badge worker-badge-${browserSeat.status}`}>{browserSeat.status}</span>
+              {browserSeat.activeTaskId && (
+                <code className="mono-chip">{browserSeat.activeTaskId.slice(0, 12)}</code>
+              )}
+            </div>
+            <div className="seat-bar-actions">
+              <label className="toggle-label" title="Automatically claim matching queued tasks when idle">
+                <input
+                  type="checkbox"
+                  checked={autoClaim}
+                  onChange={(e) => setAutoClaim(e.target.checked)}
+                />
+                <span>Auto-Claim</span>
+              </label>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={claiming || Boolean(browserSeat.activeTaskId)}
+                onClick={() => void handleClaimNext(false)}
+              >
+                {claiming ? 'Claiming…' : 'Claim Next Matching Task'}
+              </button>
+              <button type="button" className="btn btn-ghost btn-xs" onClick={onLeaveSeat}>
+                Leave Seat
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="seat-bar-info">
+              <strong>No Active Browser Seat</strong>
+              <span className="muted-note">
+                {user
+                  ? 'Join as a browser employee to claim and complete tasks directly in this tab.'
+                  : 'Sign in in the header above to join as a browser employee.'}
+              </span>
+            </div>
+            <div className="seat-bar-actions">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={!user}
+                onClick={() => setShowJoinModal(true)}
+              >
+                + Join as Employee
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+
+      {showJoinModal && user && (
+        <JoinSeatModal
+          user={user}
+          departments={departments}
+          onClose={() => setShowJoinModal(false)}
+          onJoined={onSeatJoined}
+          onNotify={onNotify}
+        />
+      )}
+
       <section className="panel">
         <div className="panel-header">
           <div>

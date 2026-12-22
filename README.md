@@ -175,6 +175,22 @@ npx self-engine-worker join \
 npx self-engine-worker mcp-config --profile work --repo /path/to/your/repo
 ```
 
+### Connecting to Vercel / Serverless Hubs & Browser Seats
+When connecting to a serverless Hub (such as Vercel, where WebSocket `/ws` upgrades are unavailable), workers automatically fall back to HTTPS polling (`--transport auto`) or can force HTTPS polling explicitly:
+
+```bash
+# Connect a remote worker to a serverless HTTPS Hub
+npx self-engine-worker join \
+  --hub https://your-hub.vercel.app \
+  --transport auto \
+  --poll-ms 2500 \
+  --department backend \
+  --roles engineer \
+  --adapter gemini-cli
+```
+
+Contributors can also join directly from the **Browser Dashboard** without installing a CLI: sign in, click **+ Join as Employee** in the Roster or Web-Relay Inbox tab to register a `web-relay` browser seat, and claim/submit tasks directly from the browser.
+
 ### Supported Adapters
 | Adapter | Flag | Backing Runtime |
 | --- | --- | --- |
