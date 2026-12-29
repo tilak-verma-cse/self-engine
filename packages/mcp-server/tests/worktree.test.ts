@@ -29,7 +29,9 @@ const EXPECTED_TOOLS = [
   'swarm_apply_worktree',
   'swarm_verify_result',
   'swarm_apply_pack',
-  'swarm_run_verification'
+  'swarm_run_verification',
+  'swarm_local_tool',
+  'swarm_approve_tool'
 ] as const;
 
 async function initTempGitRepo(prefix = 'self-engine-wt-test-'): Promise<string> {

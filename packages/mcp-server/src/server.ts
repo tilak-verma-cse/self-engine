@@ -16,6 +16,7 @@ import {
 import { z } from 'zod';
 import { HubClient, type WorkflowPackId } from './hub-client.js';
 import { runVerificationCommand } from './sandbox.js';
+import { ToolBridge, type ApprovalStatus } from './tool-bridge.js';
 import {
   validateUnifiedDiffStrict,
   WorktreeManager,
@@ -24,6 +25,17 @@ import {
 
 const execFile = promisify(execFileCb);
 const WorkflowPackIdSchema = z.enum(['software-company', 'discovery-lab']);
+const LocalToolNameSchema = z.enum([
+  'list_files',
+  'read_file',
+  'search_files',
+  'git_status',
+  'git_diff',
+  'write_file',
+  'run_command',
+  'git_commit'
+]);
+const ApprovalStatusSchema = z.enum(['pending', 'approved', 'rejected']);
 
 const SETTLED_TASK_STATUSES = new Set<TaskStatus>([
   'verified',
@@ -39,11 +51,15 @@ export interface CreateMcpServerOptions {
   repoRoot?: string;
   hubClient?: HubClient;
   worktreeManager?: WorktreeManager;
+  toolBridge?: ToolBridge;
+  allowedRoots?: string[];
+  preApprovedTools?: string[];
 }
 
 export interface SwarmToolContext {
   hub: HubClient;
   worktree: WorktreeManager;
+  toolBridge?: ToolBridge;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -76,6 +92,8 @@ function toToolError(err: unknown) {
 
 export function createSwarmHandlers(ctx: SwarmToolContext) {
   const { hub, worktree } = ctx;
+  const toolBridge =
+    ctx.toolBridge ?? new ToolBridge({ allowedRoots: [worktree.repoRoot] });
 
   async function inspectDeliverable(taskId: string): Promise<{
     task: TaskRecord;
@@ -439,6 +457,35 @@ export function createSwarmHandlers(ctx: SwarmToolContext) {
         worktreePath,
         ...result
       };
+    },
+
+    async swarmLocalTool(args: {
+      tool: z.infer<typeof LocalToolNameSchema>;
+      args?: Record<string, unknown>;
+      reason?: string;
+    }) {
+      return toolBridge.invoke(args.tool, args.args ?? {}, args.reason);
+    },
+
+    async swarmApproveTool(args: {
+      action: 'list' | 'approve' | 'reject';
+      id?: string;
+      status?: ApprovalStatus;
+      note?: string;
+    }) {
+      if (args.action === 'list') {
+        const approvals = toolBridge.listApprovals(args.status);
+        return { count: approvals.length, approvals };
+      }
+      if (!args.id) {
+        throw new Error(`swarm_approve_tool action "${args.action}" requires an "id"`);
+      }
+      if (args.action === 'approve') {
+        const approval = await toolBridge.approve(args.id);
+        return { approval };
+      }
+      const approval = toolBridge.reject(args.id, args.note);
+      return { approval };
     }
   };
 }
@@ -453,8 +500,14 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
   const worktree =
     options.worktreeManager ??
     new WorktreeManager(options.repoRoot ?? process.env.SELF_ENGINE_REPO_ROOT ?? process.cwd());
+  const toolBridge =
+    options.toolBridge ??
+    new ToolBridge({
+      allowedRoots: options.allowedRoots ?? [worktree.repoRoot],
+      preApprovedTools: options.preApprovedTools
+    });
 
-  const handlers = createSwarmHandlers({ hub, worktree });
+  const handlers = createSwarmHandlers({ hub, worktree, toolBridge });
 
   const server = new McpServer({
     name: 'self-engine-mcp',
@@ -697,6 +750,33 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
       })
     },
     wrap((args) => handlers.swarmRunVerification(args))
+  );
+
+  server.registerTool(
+    'swarm_local_tool',
+    {
+      description: 'Invoke a scoped local laptop tool within allowed workspace roots. Read-only tools auto-execute; write/exec tools are queued for 1-click CEO approval unless pre-approved.',
+      inputSchema: z.object({
+        tool: LocalToolNameSchema.describe('Local tool name to invoke'),
+        args: z.record(z.unknown()).optional().describe('Tool arguments object'),
+        reason: z.string().optional().describe('Reason for requesting write/exec tool execution')
+      })
+    },
+    wrap((args) => handlers.swarmLocalTool(args))
+  );
+
+  server.registerTool(
+    'swarm_approve_tool',
+    {
+      description: 'List pending/decided local tool approvals, approve a queued ApprovalRequest to execute it, or reject it.',
+      inputSchema: z.object({
+        action: z.enum(['list', 'approve', 'reject']).describe('Approval queue action'),
+        id: z.string().optional().describe('ApprovalRequest ID (required for approve/reject)'),
+        status: ApprovalStatusSchema.optional().describe('Optional status filter when listing approvals'),
+        note: z.string().optional().describe('Optional note when rejecting an approval')
+      })
+    },
+    wrap((args) => handlers.swarmApproveTool(args))
   );
 
   return server;

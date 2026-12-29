@@ -4,6 +4,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  DiscoveryStageSchema,
+  EvidenceStanceSchema,
+  HypothesisStatusSchema,
+  KnowledgeDocKindSchema,
   ContextBundleSchema,
   DeliverableSchema,
   getWorkflowPack,
@@ -27,6 +31,7 @@ import {
 } from '@self-engine/protocol';
 import { normalizeBlobRef, type BlobStore } from '@self-engine/storage';
 import { AuthManager, type AuthUser } from './auth.js';
+import { DiscoveryEngine } from './discovery.js';
 import {
   compileContextPrompt,
   parseRawDeliverableText,
@@ -50,6 +55,7 @@ export interface HubServerOptions {
   googleClientSecret?: string;
   googleRedirectUri?: string;
   verifyExternalToken?: (token: string) => Promise<AuthUser | null>;
+  discoveryEngine?: DiscoveryEngine;
 }
 
 const MAX_CONTEXT_FILES = 50;
@@ -85,6 +91,7 @@ export class HubServer {
   readonly backend: SwarmBackend;
   readonly blobStore: BlobStore;
   readonly auth: AuthManager;
+  readonly discovery: DiscoveryEngine;
 
   private readonly host: string;
   private readonly requestedPort: number;
@@ -135,6 +142,7 @@ export class HubServer {
       googleRedirectUri: opts.googleRedirectUri,
       verifyExternalToken: opts.verifyExternalToken
     });
+    this.discovery = opts.discoveryEngine ?? new DiscoveryEngine();
   }
 
   get port(): number {
@@ -1494,6 +1502,179 @@ export class HubServer {
         } else {
           this.sendJson(res, 200, { ready: true, rawText: rec.rawText });
         }
+        return;
+      }
+
+      // Discovery Engine
+      if (method === 'GET' && pathname === '/api/discovery/missions') {
+        const missions = this.discovery.listMissions();
+        this.sendJson(res, 200, { missions });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/discovery/missions') {
+        const body = await this.readJsonBody<{
+          title?: string;
+          prompt?: string;
+          hypotheses?: Array<string | { statement: string; status?: 'open' | 'supported' | 'refuted' | 'uncertain' }>;
+        }>(req);
+        if (!body.title || !body.prompt) {
+          throw new HttpError(400, 'title and prompt are required');
+        }
+        const mission = this.discovery.createDiscoveryMission({
+          title: body.title,
+          prompt: body.prompt,
+          hypotheses: body.hypotheses
+        });
+        this.sendJson(res, 201, { mission });
+        return;
+      }
+
+      const discStageMatch = /^\/api\/discovery\/missions\/([^/]+)\/stage$/.exec(pathname);
+      if (method === 'POST' && discStageMatch) {
+        const missionId = decodeURIComponent(discStageMatch[1]);
+        const body = await this.readJsonBody<{ stage?: unknown }>(req);
+        const stage =
+          body.stage !== undefined ? DiscoveryStageSchema.parse(body.stage) : undefined;
+        const mission = this.discovery.advanceStage(missionId, stage);
+        this.sendJson(res, 200, { mission });
+        return;
+      }
+
+      const discDocsMatch = /^\/api\/discovery\/missions\/([^/]+)\/docs$/.exec(pathname);
+      if (method === 'POST' && discDocsMatch) {
+        const missionId = decodeURIComponent(discDocsMatch[1]);
+        const body = await this.readJsonBody<{
+          title?: string;
+          kind?: unknown;
+          content?: string;
+          pathOrUrl?: string;
+          tags?: string[];
+        }>(req);
+        if (!body.title || !body.kind) {
+          throw new HttpError(400, 'title and kind are required');
+        }
+        const result = this.discovery.ingestKnowledgeDoc(missionId, {
+          title: body.title,
+          kind: KnowledgeDocKindSchema.parse(body.kind),
+          content: body.content,
+          pathOrUrl: body.pathOrUrl,
+          tags: body.tags
+        });
+        this.sendJson(res, 201, result);
+        return;
+      }
+
+      const discEvidencePatchMatch =
+        /^\/api\/discovery\/missions\/([^/]+)\/evidence\/([^/]+)$/.exec(pathname);
+      if (method === 'PATCH' && discEvidencePatchMatch) {
+        const missionId = decodeURIComponent(discEvidencePatchMatch[1]);
+        const evidenceId = decodeURIComponent(discEvidencePatchMatch[2]);
+        const body = await this.readJsonBody<{
+          confidence?: number;
+          stance?: unknown;
+          verified?: boolean;
+          tags?: string[];
+          notes?: string;
+          contradiction?: boolean;
+          contradictsIds?: string[];
+          hypothesisId?: string;
+          hypothesisStatus?: unknown;
+        }>(req);
+        const result = this.discovery.crossCheckEvidence(missionId, evidenceId, {
+          confidence: body.confidence,
+          stance: body.stance !== undefined ? EvidenceStanceSchema.parse(body.stance) : undefined,
+          verified: body.verified,
+          tags: body.tags,
+          notes: body.notes,
+          contradiction: body.contradiction,
+          contradictsIds: body.contradictsIds,
+          hypothesisId: body.hypothesisId,
+          hypothesisStatus:
+            body.hypothesisStatus !== undefined
+              ? HypothesisStatusSchema.parse(body.hypothesisStatus)
+              : undefined
+        });
+        this.sendJson(res, 200, result);
+        return;
+      }
+
+      const discEvidenceMatch = /^\/api\/discovery\/missions\/([^/]+)\/evidence$/.exec(pathname);
+      if (method === 'POST' && discEvidenceMatch) {
+        const missionId = decodeURIComponent(discEvidenceMatch[1]);
+        const body = await this.readJsonBody<{
+          claim?: string;
+          source?: string;
+          confidence?: number;
+          stance?: unknown;
+          verified?: boolean;
+          tags?: string[];
+          contradictsIds?: string[];
+          notes?: string;
+          hypothesisIds?: string[];
+        }>(req);
+        if (!body.claim || !body.source || body.stance === undefined) {
+          throw new HttpError(400, 'claim, source, and stance are required');
+        }
+        const result = this.discovery.addEvidence(missionId, {
+          claim: body.claim,
+          source: body.source,
+          confidence: typeof body.confidence === 'number' ? body.confidence : 0.5,
+          stance: EvidenceStanceSchema.parse(body.stance),
+          verified: body.verified,
+          tags: body.tags,
+          contradictsIds: body.contradictsIds,
+          notes: body.notes,
+          hypothesisIds: body.hypothesisIds
+        });
+        this.sendJson(res, 201, result);
+        return;
+      }
+
+      const discReportMatch = /^\/api\/discovery\/missions\/([^/]+)\/report$/.exec(pathname);
+      if (method === 'POST' && discReportMatch) {
+        const missionId = decodeURIComponent(discReportMatch[1]);
+        const result = this.discovery.generateReport(missionId);
+        this.sendJson(res, 200, result);
+        return;
+      }
+
+      const discHandoffMatch = /^\/api\/discovery\/missions\/([^/]+)\/handoff$/.exec(pathname);
+      if (method === 'POST' && discHandoffMatch) {
+        const missionId = decodeURIComponent(discHandoffMatch[1]);
+        const result = await this.discovery.handoffToSoftwareSwarm(missionId, async (input) => {
+          const depts = await this.backend.listDepartments();
+          if (!depts.some((d) => d.name === input.department)) {
+            await this.applyWorkflowPack('software-company');
+          }
+          const task = await this.backend.createTask({
+            kind: 'mission',
+            title: input.title,
+            department: input.department,
+            target: input.target,
+            outputKind: input.outputKind,
+            brief: input.brief,
+            brainKeys: input.brainKeys,
+            createdBy: 'discovery-engine'
+          });
+          this.broadcastDashboard({ type: 'task:updated', task });
+          if (task.status === 'queued') {
+            this.scheduleDispatch();
+          }
+          return task;
+        });
+        this.sendJson(res, 200, result);
+        return;
+      }
+
+      const discGetMatch = /^\/api\/discovery\/missions\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && discGetMatch) {
+        const missionId = decodeURIComponent(discGetMatch[1]);
+        const mission = this.discovery.getMission(missionId);
+        if (!mission) {
+          throw new HttpError(404, `Discovery mission not found: ${missionId}`);
+        }
+        this.sendJson(res, 200, { mission });
         return;
       }
 

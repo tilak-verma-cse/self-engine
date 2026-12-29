@@ -29,8 +29,9 @@ import { BoardTab } from './components/BoardTab';
 import { RosterTab } from './components/RosterTab';
 import { BrainFilesTab } from './components/BrainFilesTab';
 import { WebRelayTab } from './components/WebRelayTab';
+import { DiscoveryTab } from './components/DiscoveryTab';
 
-type TabKey = 'org' | 'board' | 'roster' | 'brain' | 'relay';
+type TabKey = 'org' | 'board' | 'roster' | 'brain' | 'relay' | 'discovery';
 
 interface ToastMessage {
   id: number;
@@ -422,6 +423,14 @@ export function App() {
         >
           <span>Web-Relay Inbox</span>
         </button>
+
+        <button
+          type="button"
+          className={`tab-btn ${activeTab === 'discovery' ? 'tab-active' : ''}`}
+          onClick={() => setActiveTab('discovery')}
+        >
+          <span>Discovery</span>
+        </button>
       </nav>
 
       <main className="main-content">
@@ -489,6 +498,12 @@ export function App() {
                 browserSeat={browserSeat}
                 onSeatJoined={handleSeatJoined}
                 onLeaveSeat={handleLeaveSeat}
+                onRefreshState={refreshState}
+                onNotify={notify}
+              />
+            )}
+            {activeTab === 'discovery' && (
+              <DiscoveryTab
                 onRefreshState={refreshState}
                 onNotify={notify}
               />

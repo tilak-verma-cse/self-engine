@@ -1,0 +1,27 @@
+{
+  "name": "@self-engine/desktop",
+  "version": "2.0.0",
+  "type": "module",
+  "description": "Isolated Web AI Container Manager and Hybrid Smart Bridge for Self Engine Desktop",
+  "main": "./dist/main.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./dist/index.js",
+      "types": "./dist/index.d.ts"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run tests/container-manager.test.ts",
+    "start": "electron ./dist/main.js"
+  },
+  "peerDependencies": {
+    "electron": ">=30.0.0"
+  },
+  "peerDependenciesMeta": {
+    "electron": {
+      "optional": true
+    }
+  }
+}

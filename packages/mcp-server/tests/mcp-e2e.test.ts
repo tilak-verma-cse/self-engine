@@ -30,7 +30,9 @@ const EXPECTED_17_TOOLS = [
   'swarm_apply_worktree',
   'swarm_verify_result',
   'swarm_apply_pack',
-  'swarm_run_verification'
+  'swarm_run_verification',
+  'swarm_local_tool',
+  'swarm_approve_tool'
 ] as const;
 
 function parseToolJson<T>(res: { isError?: boolean; content: unknown }): T {

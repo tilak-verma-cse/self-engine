@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Self Engine Desktop — Web AI Containers</title>
+    <style>
+      :root {
+        --bg: #0b0e14;
+        --panel: #131822;
+        --border: #252c3b;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --accent: #3b82f6;
+        --ok: #22c55e;
+        --warn: #f59e0b;
+        --err: #ef4444;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: Inter, system-ui, -apple-system, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        height: 100vh;
+        display: grid;
+        grid-template-columns: 280px 1fr;
+        overflow: hidden;
+      }
+      aside {
+        background: var(--panel);
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        padding: 12px;
+        gap: 10px;
+        overflow-y: auto;
+      }
+      aside h1 {
+        font-size: 14px;
+        margin: 0 0 4px;
+        letter-spacing: 0.02em;
+      }
+      .container-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .container-item {
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 8px 10px;
+        cursor: pointer;
+        background: transparent;
+        color: inherit;
+        text-align: left;
+      }
+      .container-item.active {
+        border-color: var(--accent);
+        background: rgba(59, 130, 246, 0.12);
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+      }
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        display: inline-block;
+      }
+      .dot.ready { background: var(--ok); }
+      .dot.busy { background: var(--accent); }
+      .dot.cooldown, .dot.needs_login { background: var(--warn); }
+      .dot.error { background: var(--err); }
+      .meta {
+        font-size: 11px;
+        color: var(--muted);
+        margin-top: 3px;
+      }
+      .tags {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        margin-top: 6px;
+      }
+      .tag {
+        font-size: 10px;
+        padding: 2px 6px;
+        border-radius: 999px;
+        background: #1f2937;
+        color: #cbd5e1;
+      }
+      main {
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        min-width: 0;
+      }
+      #bridge-banner {
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--border);
+        background: #111827;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 13px;
+      }
+      #bridge-banner.needs_user_action {
+        background: rgba(245, 158, 11, 0.16);
+        border-bottom-color: var(--warn);
+      }
+      .workspace {
+        flex: 1;
+        display: grid;
+        grid-template-columns: 1fr 290px;
+        min-height: 0;
+      }
+      #webview-host {
+        position: relative;
+        background: #0f141c;
+        min-height: 0;
+      }
+      webview {
+        width: 100%;
+        height: 100%;
+        border: none;
+      }
+      #capability-editor {
+        background: var(--panel);
+        border-left: 1px solid var(--border);
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        overflow-y: auto;
+      }
+      label {
+        font-size: 11px;
+        color: var(--muted);
+        display: block;
+        margin-bottom: 4px;
+      }
+      input, textarea, button, select {
+        font: inherit;
+        font-size: 12px;
+      }
+      input, textarea, select {
+        width: 100%;
+        background: var(--bg);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 6px 8px;
+      }
+      button {
+        border: 1px solid var(--border);
+        background: #1d2534;
+        color: var(--text);
+        border-radius: 6px;
+        padding: 6px 10px;
+        cursor: pointer;
+      }
+      button.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+      }
+    </style>
+  </head>
+  <body>
+    <aside>
+      <h1>Web AI Containers</h1>
+      <div class="container-list" id="container-list"></div>
+    </aside>
+
+    <main>
+      <div id="bridge-banner">
+        <span id="bridge-status-text">Smart Bridge idle</span>
+        <div class="row">
+          <button id="bridge-resume-btn" hidden>Resume After Action</button>
+        </div>
+      </div>
+
+      <div class="workspace">
+        <div id="webview-host"></div>
+
+        <section id="capability-editor">
+          <h2 style="font-size: 13px; margin: 0">Capability Card</h2>
+          <div>
+            <label for="card-label">Label</label>
+            <input id="card-label" type="text" />
+          </div>
+          <div>
+            <label for="card-partition">Isolated Partition</label>
+            <input id="card-partition" type="text" readonly />
+          </div>
+          <div>
+            <label for="card-tier">Detected Tier / Model</label>
+            <input id="card-tier" type="text" placeholder="e.g. Claude Sonnet / Pro" />
+          </div>
+          <div>
+            <label for="card-tags">Capability Tags (comma-separated)</label>
+            <textarea id="card-tags" rows="3" placeholder="Deep Research, Best for Code"></textarea>
+          </div>
+          <div class="row">
+            <button id="save-card-btn" class="primary">Save Card</button>
+            <button id="clear-cooldown-btn">Clear Cooldown</button>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <script type="module" src="./renderer.js"></script>
+  </body>
+</html>
