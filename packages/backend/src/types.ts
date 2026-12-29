@@ -150,7 +150,7 @@ export interface BackendStateSnapshot {
 }
 
 export interface SwarmBackend {
-  readonly mode: 'local' | 'supabase';
+  readonly mode: 'local' | 'supabase' | 'dynamodb';
   close?(): Promise<void> | void;
 
   ensureDefaultProject(name?: string): Promise<ProjectConfig>;

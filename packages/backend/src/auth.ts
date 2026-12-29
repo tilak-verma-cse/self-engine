@@ -50,14 +50,15 @@ export class AuthManager {
   readonly config: AuthConfig;
   private readonly externalTokenCache = new Map<string, { user: AuthUser; expiresAt: number }>();
 
-  constructor(opts: Partial<AuthConfig> & { mode?: 'local' | 'supabase' } = {}) {
+  constructor(opts: Partial<AuthConfig> & { mode?: 'local' | 'supabase' | 'dynamodb' } = {}) {
     const coordinatorToken =
       opts.coordinatorToken ?? process.env.SELF_ENGINE_COORDINATOR_TOKEN ?? '';
     const requireAuth =
       opts.requireAuth ??
       (process.env.SELF_ENGINE_REQUIRE_AUTH === 'true' ||
         Boolean(coordinatorToken) ||
-        opts.mode === 'supabase');
+        opts.mode === 'supabase' ||
+        opts.mode === 'dynamodb');
 
     const authSecret =
       opts.authSecret ??

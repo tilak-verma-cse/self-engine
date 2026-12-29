@@ -8,7 +8,7 @@ export interface BlobMeta {
 }
 
 export interface BlobStore {
-  readonly kind: 'local' | 'supabase' | 'gdrive';
+  readonly kind: 'local' | 'supabase' | 'gdrive' | 's3';
   put(data: Buffer | string, contentType?: string): Promise<BlobMeta>;
   get(ref: string): Promise<Buffer>;
   exists(ref: string): Promise<boolean>;

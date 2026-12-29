@@ -4,4 +4,6 @@ export * from './auth.js';
 export * from './discovery.js';
 export * from './local/local-backend.js';
 export * from './supabase/supabase-backend.js';
+export * from './aws/dynamo-backend.js';
+export * from './aws/cognito-auth.js';
 export * from './server.js';

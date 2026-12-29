@@ -12,6 +12,11 @@ import {
   type AuthUser,
   type WsConnectionStatus
 } from '../api';
+import {
+  clearCognitoSession,
+  isCognitoConfigured,
+  startCognitoGoogleSignIn
+} from '../lib/amplify-auth';
 
 interface HeaderProps {
   project: ProjectConfig | null;
@@ -81,6 +86,11 @@ export function Header({
   const handleGoogleSignIn = async () => {
     setAuthBusy(true);
     try {
+      if (isCognitoConfigured()) {
+        await startCognitoGoogleSignIn(window.location.origin);
+        return;
+      }
+
       const supabase = getSupabaseClient();
       if (supabase && isSupabaseConfigured) {
         const { error } = await supabase.auth.signInWithOAuth({
@@ -126,6 +136,7 @@ export function Header({
 
   const handleSignOut = async () => {
     setStoredToken(null);
+    clearCognitoSession();
     const supabase = getSupabaseClient();
     if (supabase) {
       await supabase.auth.signOut().catch(() => undefined);

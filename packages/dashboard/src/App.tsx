@@ -30,6 +30,11 @@ import { RosterTab } from './components/RosterTab';
 import { BrainFilesTab } from './components/BrainFilesTab';
 import { WebRelayTab } from './components/WebRelayTab';
 import { DiscoveryTab } from './components/DiscoveryTab';
+import {
+  captureCognitoOAuthCallback,
+  getStoredCognitoSession,
+  isCognitoConfigured
+} from './lib/amplify-auth';
 
 type TabKey = 'org' | 'board' | 'roster' | 'brain' | 'relay' | 'discovery';
 
@@ -136,6 +141,23 @@ export function App() {
   // Bootstrap auth (URL OAuth token, Supabase session, Hub /api/auth/me)
   useEffect(() => {
     captureOAuthTokenFromUrl();
+
+    if (isCognitoConfigured()) {
+      const existing = getStoredCognitoSession();
+      if (existing) {
+        setStoredToken(existing.idToken);
+        setUser(existing.user);
+      }
+      captureCognitoOAuthCallback()
+        .then((res) => {
+          if (res) {
+            setStoredToken(res.idToken);
+            setUser(res.user);
+            refreshState();
+          }
+        })
+        .catch(() => undefined);
+    }
 
     const supabase = getSupabaseClient();
     let unsubSupabase: (() => void) | null = null;
