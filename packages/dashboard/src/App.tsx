@@ -30,13 +30,14 @@ import { RosterTab } from './components/RosterTab';
 import { BrainFilesTab } from './components/BrainFilesTab';
 import { WebRelayTab } from './components/WebRelayTab';
 import { DiscoveryTab } from './components/DiscoveryTab';
+import { MissionControlTab } from './components/MissionControlTab';
 import {
   captureCognitoOAuthCallback,
   getStoredCognitoSession,
   isCognitoConfigured
 } from './lib/amplify-auth';
 
-type TabKey = 'org' | 'board' | 'roster' | 'brain' | 'relay' | 'discovery';
+type TabKey = 'mission-control' | 'org' | 'board' | 'roster' | 'brain' | 'relay' | 'discovery';
 
 interface ToastMessage {
   id: number;
@@ -79,7 +80,7 @@ function upsertById<T extends { id: string }>(list: T[], item: T): T[] {
 }
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<TabKey>('org');
+  const [activeTab, setActiveTab] = useState<TabKey>('mission-control');
   const [wsRawStatus, setWsRawStatus] = useState<'connecting' | 'ws' | 'offline'>('connecting');
   const [httpHealthy, setHttpHealthy] = useState<boolean | null>(null);
   const [hubEpoch, setHubEpoch] = useState(0);
@@ -396,6 +397,14 @@ export function App() {
       <nav className="tab-nav" aria-label="Dashboard sections">
         <button
           type="button"
+          className={`tab-btn ${activeTab === 'mission-control' ? 'tab-active' : ''}`}
+          onClick={() => setActiveTab('mission-control')}
+        >
+          <span>Mission Control</span>
+        </button>
+
+        <button
+          type="button"
           className={`tab-btn ${activeTab === 'org' ? 'tab-active' : ''}`}
           onClick={() => setActiveTab('org')}
         >
@@ -456,7 +465,14 @@ export function App() {
       </nav>
 
       <main className="main-content">
-        {authRequired ? (
+        {activeTab === 'mission-control' ? (
+          <MissionControlTab
+            workers={workers}
+            tasks={tasks}
+            messages={messages}
+            onNotify={notify}
+          />
+        ) : authRequired ? (
           <div className="panel auth-gate-panel">
             <h2>Authentication Required</h2>
             <p className="muted-note">
