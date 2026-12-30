@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { BoardMessage, TaskRecord, WorkerProfile } from '@self-engine/protocol';
 import '../styles/mission-control.css';
 
@@ -12,11 +12,11 @@ interface ArmySeat {
   name: string;
   provider: SeatProvider;
   url: string;
-  department: string;
-  persona: string;
-  tags: string[];
+  capabilities: string[];
   source: SeatSource;
   status: SeatStatus;
+  assignedRole: string | null;
+  assignedStepId: string | null;
   stagedOverlay: string;
   livePreview: string;
 }
@@ -24,9 +24,10 @@ interface ArmySeat {
 interface PlanStep {
   id: string;
   label: string;
-  seatId: string;
-  seatName: string;
-  persona: string;
+  requiredCapability: string;
+  role: string;
+  seatId: string | null;
+  seatName: string | null;
   status: StepStatus;
   progress: number;
   streamedResult: string;
@@ -68,32 +69,40 @@ const PROVIDER_URLS: Record<SeatProvider, string> = {
   Grok: 'grok.com'
 };
 
+const PROVIDER_CAPABILITIES: Record<SeatProvider, string[]> = {
+  Gemini: ['Deep Research', '2M Context'],
+  Claude: ['Best for Code', 'Specs'],
+  ChatGPT: ['Reasoning', 'Critique'],
+  Perplexity: ['Live Citations', 'Web'],
+  NotebookLM: ['PDFs & Notes', 'Study'],
+  Grok: ['Fast Web', 'Synthesis']
+};
+
 const INITIAL_SEATS: ArmySeat[] = [
   {
     id: 'seat-gemini-1',
     name: 'Gemini #1',
     provider: 'Gemini',
     url: 'gemini.google.com',
-    department: 'Research & Discovery',
-    persona: 'Researcher',
-    tags: ['Deep Research', '2M Context'],
+    capabilities: ['Deep Research', '2M Context'],
     source: 'web',
-    status: 'busy',
-    stagedOverlay: 'Staged as Researcher: map primary sources & benchmarks',
-    livePreview:
-      'Compiled 14 benchmarks comparing Electron isolated webview partitions (~1.1 GB for 5 seats) vs Dockerized browsers (~4.2 GB). Flagging memory ceiling & OAuth session persistence findings…'
+    status: 'ready',
+    assignedRole: null,
+    assignedStepId: null,
+    stagedOverlay: 'In Pool · Waiting for One Mind',
+    livePreview: 'Logged-in Gemini session ready. One Mind will assign a role when needed.'
   },
   {
     id: 'seat-perplexity-1',
     name: 'Perplexity #1',
     provider: 'Perplexity',
     url: 'perplexity.ai',
-    department: 'Research & Discovery',
-    persona: 'Fact-Checker',
-    tags: ['Live Citations', 'Web'],
+    capabilities: ['Live Citations', 'Web'],
     source: 'web',
     status: 'busy',
-    stagedOverlay: 'Staged as Fact-Checker: cross-check claim #2 & #3',
+    assignedRole: 'Fact-Checker',
+    assignedStepId: 'st-2',
+    stagedOverlay: 'Staged as Fact-Checker: cross-check claims & sources',
     livePreview:
       'Cross-checking Electron `persist:container-<id>` isolation specs and Cognito PKCE token limits against 2026 release notes… 3/4 citations verified.'
   },
@@ -102,41 +111,40 @@ const INITIAL_SEATS: ArmySeat[] = [
     name: 'NotebookLM #1',
     provider: 'NotebookLM',
     url: 'notebooklm.google.com',
-    department: 'Research & Discovery',
-    persona: 'Archivist',
-    tags: ['PDFs & Notes', 'Study'],
+    capabilities: ['PDFs & Notes', 'Study'],
     source: 'web',
     status: 'ready',
-    stagedOverlay: 'Idle · Ready to ground local PDFs & workspace notes',
+    assignedRole: null,
+    assignedStepId: null,
+    stagedOverlay: 'In Pool · Waiting for One Mind',
     livePreview:
-      'Indexed 9 local architecture notes & PDF transcripts. Ready to synthesize citations on demand.'
+      'Indexed 9 local architecture notes & PDF transcripts. Free in pool for the next assignment.'
   },
   {
     id: 'seat-claude-1',
     name: 'Claude #1',
     provider: 'Claude',
     url: 'claude.ai',
-    department: 'Engineering',
-    persona: 'Architect',
-    tags: ['Best for Code', 'Specs'],
+    capabilities: ['Best for Code', 'Specs'],
     source: 'web',
-    status: 'busy',
-    stagedOverlay: 'Staged as Architect: draft prototype spec & IPC contract',
-    livePreview:
-      'Drafting IPC contract for `ContainerManager` + `SmartBridge` with zero-bypass login pause hooks and scoped `ToolBridge` approval payloads…'
+    status: 'ready',
+    assignedRole: null,
+    assignedStepId: null,
+    stagedOverlay: 'In Pool · Waiting for One Mind',
+    livePreview: 'Ready in pool. One Mind will pick Claude automatically for architecture or code.'
   },
   {
     id: 'seat-chatgpt-2',
     name: 'ChatGPT #2',
     provider: 'ChatGPT',
     url: 'chatgpt.com',
-    department: 'QA & Critique',
-    persona: 'Skeptic',
-    tags: ['Reasoning', 'Critique'],
+    capabilities: ['Reasoning', 'Critique'],
     source: 'web',
     status: 'needs_login',
-    stagedOverlay: 'Staged as Skeptic: verify claim #3 & edge cases',
-    livePreview: 'Session paused — Google / OpenAI sign-in required in this isolated container.'
+    assignedRole: null,
+    assignedStepId: null,
+    stagedOverlay: 'Session paused · Sign in to join Available Pool',
+    livePreview: 'Sign-in required in this isolated container before One Mind can assign it.'
   }
 ];
 
@@ -148,20 +156,22 @@ const INITIAL_MISSION: MissionRun = {
     {
       id: 'st-1',
       label: 'Explore',
+      requiredCapability: 'Deep Research',
+      role: 'Researcher',
       seatId: 'seat-gemini-1',
       seatName: 'Gemini #1',
-      persona: 'Researcher',
       status: 'done',
       progress: 100,
       streamedResult:
-        'Isolated Electron partitions keep 5+ logged-in Web AI sessions under 1.1 GB RAM with separate cookies and zero Docker overhead.'
+        'Isolated Electron partitions keep 5+ logged-in Web AI sessions under 1.1 GB RAM with separate cookies and zero Docker overhead. (Gemini #1 returned to Available Pool.)'
     },
     {
       id: 'st-2',
       label: 'Cross-check',
+      requiredCapability: 'Live Citations',
+      role: 'Fact-Checker',
       seatId: 'seat-perplexity-1',
       seatName: 'Perplexity #1',
-      persona: 'Fact-Checker',
       status: 'running',
       progress: 72,
       streamedResult:
@@ -170,49 +180,50 @@ const INITIAL_MISSION: MissionRun = {
     {
       id: 'st-3',
       label: 'Build spec',
-      seatId: 'seat-claude-1',
-      seatName: 'Claude #1',
-      persona: 'Architect',
-      status: 'running',
-      progress: 54,
-      streamedResult:
-        'Writing clean IPC schema for SmartBridge prompt staging, CEO approval queue, and Results Drawer handoff…'
+      requiredCapability: 'Best for Code',
+      role: 'Architect',
+      seatId: null,
+      seatName: null,
+      status: 'pending',
+      progress: 0,
+      streamedResult: ''
     },
     {
       id: 'st-4',
       label: 'Critique',
-      seatId: 'seat-chatgpt-2',
-      seatName: 'ChatGPT #2',
-      persona: 'Skeptic',
+      requiredCapability: 'Reasoning',
+      role: 'Skeptic',
+      seatId: null,
+      seatName: null,
       status: 'pending',
       progress: 0,
       streamedResult: ''
     }
   ],
   summary:
-    'A single-window Mission Control backed by isolated Electron session partitions gives each Web AI account its own persistent login while the One Mind routes tasks by live capability and cooldown state. Scoped laptop tools auto-run reads and gate writes/shell commands behind 1-click CEO approval.',
+    'A pool-first Mission Control backed by isolated Electron session partitions lets you add any number of AI accounts with zero upfront role assignment. The One Mind picks the highest-capability available seat right as each step starts, injects its temporary persona, and returns it to the pool once finished.',
   evidence: [
     {
       id: 'ev-1',
       claim: 'Electron persist:container-<id> partitions isolate Google/AI cookies per seat at ~1/4 the RAM of browser containers.',
-      source: 'Gemini #1 · Benchmark #4',
+      source: 'Gemini #1 · Released to Pool',
       confidence: 0.94
     },
     {
       id: 'ev-2',
-      claim: 'Hybrid Smart Bridge preserves ToS compliance by pausing cleanly for user action on login or bot checks.',
-      source: 'Claude #1 · Architecture Audit',
-      confidence: 0.97
+      claim: 'Dynamic just-in-time seat assignment maximizes utilization and prevents idle locked accounts during multi-step runs.',
+      source: 'One Mind Telemetry',
+      confidence: 0.96
     },
     {
       id: 'ev-3',
       claim: 'Automatic cooldown failover prevents burst rate limits from stalling multi-step discovery pipelines.',
-      source: 'Perplexity #1 · Live Citation Check',
+      source: 'Perplexity #1 · Live Check',
       confidence: 0.91
     }
   ],
   contradictions: [
-    'Perplexity free tier rate-limits burst parallel queries after ~12 req/min — One Mind should stagger citations or fail over to Gemini Deep Research.'
+    'Perplexity free tier rate-limits burst parallel queries after ~12 req/min — One Mind automatically falls back to Gemini or NotebookLM when Perplexity enters cooldown.'
   ]
 };
 
@@ -237,6 +248,18 @@ function orbClass(provider: SeatProvider): string {
   return `mc-tile-orb mc-orb-${provider.toLowerCase()}`;
 }
 
+function pickBestSeatForStep(
+  pool: ArmySeat[],
+  requiredCapability: string
+): ArmySeat | null {
+  const ready = pool.filter((s) => s.status === 'ready');
+  if (ready.length === 0) return null;
+  const exact = ready.find((s) =>
+    s.capabilities.some((cap) => cap.toLowerCase() === requiredCapability.toLowerCase())
+  );
+  return exact ?? ready[0];
+}
+
 export function MissionControlTab({
   workers,
   tasks,
@@ -248,53 +271,62 @@ export function MissionControlTab({
 
   const [goalInput, setGoalInput] = useState('');
   const [stageMode, setStageMode] = useState<'grid' | 'focus'>('grid');
-  const [focusedSeatId, setFocusedSeatId] = useState<string>(INITIAL_SEATS[0].id);
+  const [focusedSeatId, setFocusedSeatId] = useState<string>(INITIAL_SEATS[1].id);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [showAddSeat, setShowAddSeat] = useState(false);
+  const [autoRun, setAutoRun] = useState(false);
+  const [editingStepId, setEditingStepId] = useState<string | null>(null);
 
+  // Simplified pool-first Add Seat state (provider + optional label only)
   const [newSeatName, setNewSeatName] = useState('');
   const [newSeatProvider, setNewSeatProvider] = useState<SeatProvider>('Gemini');
-  const [newSeatDept, setNewSeatDept] = useState('Research & Discovery');
-  const [newSeatPersona, setNewSeatPersona] = useState('Researcher');
 
-  // Merge any connected Hub workers cleanly into the Army rail
+  const isElectron =
+    typeof window !== 'undefined' && 'selfEngineDesktop' in window;
+
+  // Merge any connected remote Hub workers cleanly into the pool
   const allSeats = useMemo<ArmySeat[]>(() => {
-    const remoteSeats: ArmySeat[] = workers.map((w) => ({
-      id: `hub-${w.id}`,
-      name: w.name,
-      provider: w.provider.toLowerCase().includes('claude')
+    const remoteSeats: ArmySeat[] = workers.map((w) => {
+      const provider: SeatProvider = w.provider.toLowerCase().includes('claude')
         ? 'Claude'
         : w.provider.toLowerCase().includes('openai')
           ? 'ChatGPT'
-          : 'Gemini',
-      url: w.deviceId || 'remote-worker',
-      department: w.department || 'Remote Hub',
-      persona: w.roles[0] || 'Worker',
-      tags: [w.tier, w.provider],
-      source: w.provider === 'web-relay' ? 'web' : 'cli',
-      status:
-        w.status === 'busy'
-          ? 'busy'
-          : w.status === 'cooldown'
-            ? 'cooldown'
-            : w.status === 'quarantined' || w.status === 'offline'
-              ? 'needs_login'
-              : 'ready',
-      stagedOverlay: w.activeTaskId ? `Active Hub task: ${w.activeTaskId}` : 'Connected to Hub · Ready',
-      livePreview: `Remote ${w.provider} worker (${w.model}) online via Hub.`
-    }));
+          : 'Gemini';
+      return {
+        id: `hub-${w.id}`,
+        name: w.name,
+        provider,
+        url: w.deviceId || 'remote-worker',
+        capabilities: [w.tier, w.provider],
+        source: w.provider === 'web-relay' ? 'web' : 'cli',
+        status:
+          w.status === 'busy'
+            ? 'busy'
+            : w.status === 'cooldown'
+              ? 'cooldown'
+              : w.status === 'quarantined' || w.status === 'offline'
+                ? 'needs_login'
+                : 'ready',
+        assignedRole: w.activeTaskId ? w.roles[0] || 'Worker' : null,
+        assignedStepId: w.activeTaskId ?? null,
+        stagedOverlay: w.activeTaskId
+          ? `Active Hub task: ${w.activeTaskId}`
+          : 'In Pool · Connected via Hub',
+        livePreview: `Remote ${w.provider} worker (${w.model}) available in pool.`
+      };
+    });
     return [...seats, ...remoteSeats];
   }, [seats, workers]);
 
-  const seatsByDepartment = useMemo(() => {
-    const map = new Map<string, ArmySeat[]>();
-    for (const s of allSeats) {
-      const list = map.get(s.department) ?? [];
-      list.push(s);
-      map.set(s.department, list);
-    }
-    return Array.from(map.entries());
-  }, [allSeats]);
+  const assignedSeats = useMemo(
+    () => allSeats.filter((s) => s.status === 'busy' && s.assignedStepId),
+    [allSeats]
+  );
+
+  const poolSeats = useMemo(
+    () => allSeats.filter((s) => !(s.status === 'busy' && s.assignedStepId)),
+    [allSeats]
+  );
 
   const stageSeats = useMemo(() => seats.slice(0, 4), [seats]);
   const focusedSeat = useMemo(
@@ -302,15 +334,140 @@ export function MissionControlTab({
     [allSeats, focusedSeatId, seats]
   );
 
-  const isElectron =
-    typeof window !== 'undefined' && 'selfEngineDesktop' in window;
-
   const missionFinished = mission.steps.every((s) => s.status === 'done');
 
   const focusContainer = (seatId: string) => {
     setFocusedSeatId(seatId);
     setStageMode('focus');
   };
+
+  const handleReleaseSeat = (seatId: string) => {
+    setSeats((prev) =>
+      prev.map((s) =>
+        s.id === seatId
+          ? {
+              ...s,
+              status: 'ready',
+              assignedRole: null,
+              assignedStepId: null,
+              stagedOverlay: 'In Pool · Waiting for One Mind',
+              livePreview: 'Released back to Available Pool and ready for the next task.'
+            }
+          : s
+      )
+    );
+    onNotify('info', 'Released seat back to Available Pool');
+  };
+
+  const handleAdvancePlan = useCallback(() => {
+    let releasedSeatId: string | null = null;
+    let newlyAssigned: { seatId: string; role: string; stepId: string; label: string } | null = null;
+    let shouldOpenDrawer = false;
+
+    setMission((prev) => {
+      const nextSteps = prev.steps.map((s) => ({ ...s }));
+      const runningIdx = nextSteps.findIndex((s) => s.status === 'running');
+      const pendingIdx = nextSteps.findIndex((s) => s.status === 'pending');
+
+      // 1. Complete currently running step and release its seat back to the pool
+      if (runningIdx !== -1) {
+        const doneStep = nextSteps[runningIdx];
+        releasedSeatId = doneStep.seatId;
+        nextSteps[runningIdx] = {
+          ...doneStep,
+          status: 'done',
+          progress: 100,
+          streamedResult: doneStep.seatName
+            ? `Completed ${doneStep.label} via ${doneStep.seatName} (${doneStep.role}). Released back to Available Pool.`
+            : `Completed ${doneStep.label}.`
+        };
+      }
+
+      // 2. Dynamically pick best available seat from pool for the next pending step
+      if (pendingIdx !== -1) {
+        const nextStep = nextSteps[pendingIdx];
+        const candidatePool = seats.map((s) =>
+          s.id === releasedSeatId
+            ? { ...s, status: 'ready' as const, assignedRole: null, assignedStepId: null }
+            : s
+        );
+
+        const picked =
+          (nextStep.seatId ? candidatePool.find((s) => s.id === nextStep.seatId) : null) ??
+          pickBestSeatForStep(candidatePool, nextStep.requiredCapability);
+
+        if (picked) {
+          newlyAssigned = {
+            seatId: picked.id,
+            role: nextStep.role,
+            stepId: nextStep.id,
+            label: nextStep.label
+          };
+          nextSteps[pendingIdx] = {
+            ...nextStep,
+            seatId: picked.id,
+            seatName: picked.name,
+            status: 'running',
+            progress: 62,
+            streamedResult: `One Mind picked ${picked.name} from pool and assigned "${nextStep.role}" for ${nextStep.label}…`
+          };
+        } else {
+          nextSteps[pendingIdx] = {
+            ...nextStep,
+            status: 'running',
+            progress: 35,
+            streamedResult: `Waiting for a ready seat in Available Pool (${nextStep.requiredCapability})…`
+          };
+        }
+      } else {
+        shouldOpenDrawer = nextSteps.every((s) => s.status === 'done');
+      }
+
+      return { ...prev, steps: nextSteps };
+    });
+
+    if (releasedSeatId || newlyAssigned) {
+      setSeats((prev) =>
+        prev.map((s) => {
+          if (newlyAssigned && s.id === newlyAssigned.seatId) {
+            return {
+              ...s,
+              status: 'busy',
+              assignedRole: newlyAssigned.role,
+              assignedStepId: newlyAssigned.stepId,
+              stagedOverlay: `Staged as ${newlyAssigned.role}: ${newlyAssigned.label}`,
+              livePreview: `One Mind dynamically assigned this seat as ${newlyAssigned.role} for "${newlyAssigned.label}". Streaming live response…`
+            };
+          }
+          if (releasedSeatId && s.id === releasedSeatId) {
+            return {
+              ...s,
+              status: 'ready',
+              assignedRole: null,
+              assignedStepId: null,
+              stagedOverlay: 'In Pool · Waiting for One Mind',
+              livePreview: 'Finished step and returned to Available Pool automatically.'
+            };
+          }
+          return s;
+        })
+      );
+    }
+
+    if (shouldOpenDrawer) {
+      setAutoRun(false);
+      window.setTimeout(() => setDrawerOpen(true), 160);
+    }
+  }, [seats]);
+
+  // Hands-free Auto-Run loop
+  useEffect(() => {
+    if (!autoRun || missionFinished) return;
+    const timer = window.setTimeout(() => {
+      handleAdvancePlan();
+    }, 1800);
+    return () => window.clearTimeout(timer);
+  }, [autoRun, missionFinished, mission.steps, handleAdvancePlan]);
 
   const handleRunGoal = (
     e: React.FormEvent,
@@ -321,51 +478,65 @@ export function MissionControlTab({
     const text = (overrideGoal ?? goalInput).trim();
     if (!text) return;
 
-    const readyPool = seats.filter((s) => s.status !== 'needs_login' && s.status !== 'cooldown');
-    const pick = (i: number) => readyPool[i % Math.max(1, readyPool.length)] ?? seats[0];
-
     const stepDefs =
       kind === 'build'
         ? [
-            { label: 'Architecture', persona: 'Architect' },
-            { label: 'Implement UI', persona: 'Builder' },
-            { label: 'Wire Bridge', persona: 'Engineer' },
-            { label: 'Verify & Test', persona: 'QA Skeptic' }
+            { label: 'Architecture', requiredCapability: 'Specs', role: 'Architect' },
+            { label: 'Implement UI', requiredCapability: 'Best for Code', role: 'Builder' },
+            { label: 'Wire Bridge', requiredCapability: 'Best for Code', role: 'Engineer' },
+            { label: 'Verify & Test', requiredCapability: 'Reasoning', role: 'QA Skeptic' }
           ]
         : [
-            { label: 'Explore', persona: 'Researcher' },
-            { label: 'Cross-check', persona: 'Fact-Checker' },
-            { label: 'Build spec', persona: 'Architect' },
-            { label: 'Critique', persona: 'Skeptic' }
+            { label: 'Explore', requiredCapability: 'Deep Research', role: 'Researcher' },
+            { label: 'Cross-check', requiredCapability: 'Live Citations', role: 'Fact-Checker' },
+            { label: 'Build spec', requiredCapability: 'Best for Code', role: 'Architect' },
+            { label: 'Critique', requiredCapability: 'Reasoning', role: 'Skeptic' }
           ];
 
+    // Release all seats first, then assign ONLY Step 1 just-in-time
+    const resetPool: ArmySeat[] = seats.map((s) =>
+      s.status === 'busy'
+        ? {
+            ...s,
+            status: 'ready',
+            assignedRole: null,
+            assignedStepId: null,
+            stagedOverlay: 'In Pool · Waiting for One Mind'
+          }
+        : s
+    );
+    const firstPick = pickBestSeatForStep(resetPool, stepDefs[0].requiredCapability);
+
     const nextSteps: PlanStep[] = stepDefs.map((def, idx) => {
-      const chosen = pick(idx);
+      const isFirst = idx === 0 && firstPick;
       return {
         id: `step-${Date.now()}-${idx}`,
         label: def.label,
-        seatId: chosen.id,
-        seatName: chosen.name,
-        persona: def.persona,
+        requiredCapability: def.requiredCapability,
+        role: def.role,
+        seatId: isFirst ? firstPick.id : null,
+        seatName: isFirst ? firstPick.name : null,
         status: idx === 0 ? 'running' : 'pending',
-        progress: idx === 0 ? 45 : 0,
-        streamedResult:
-          idx === 0
-            ? `One Mind staged ${chosen.name} as ${def.persona} for "${text}"…`
-            : ''
+        progress: idx === 0 ? 48 : 0,
+        streamedResult: isFirst
+          ? `One Mind picked ${firstPick.name} from Available Pool as "${def.role}" for "${text}"…`
+          : ''
       };
     });
 
-    setSeats((prev) =>
-      prev.map((s) => {
-        const assigned = nextSteps.find((st) => st.seatId === s.id);
-        if (!assigned) return s;
-        return {
-          ...s,
-          status: assigned.status === 'running' ? 'busy' : s.status,
-          stagedOverlay: `Staged as ${assigned.persona}: ${assigned.label} — ${text.slice(0, 42)}`
-        };
-      })
+    setSeats(
+      resetPool.map((s) =>
+        firstPick && s.id === firstPick.id
+          ? {
+              ...s,
+              status: 'busy',
+              assignedRole: nextSteps[0].role,
+              assignedStepId: nextSteps[0].id,
+              stagedOverlay: `Staged as ${nextSteps[0].role}: ${nextSteps[0].label} — ${text.slice(0, 38)}`,
+              livePreview: `One Mind picked this seat from the pool for "${text}".`
+            }
+          : s
+      )
     );
 
     setMission({
@@ -373,69 +544,45 @@ export function MissionControlTab({
       goal: text,
       kind,
       steps: nextSteps,
-      summary: `One Mind orchestrated ${stepDefs.length} specialized containers across ${kind === 'build' ? 'Engineering & QA' : 'Research, Fact-Checking & Architecture'} for "${text}".`,
+      summary: `One Mind planned ${stepDefs.length} dynamic steps for "${text}", assigning the best available pool seat just-in-time for each step and releasing it immediately upon completion.`,
       evidence: [
         {
           id: `ev-${Date.now()}-1`,
-          claim: `Primary synthesis completed by ${nextSteps[0].seatName} (${nextSteps[0].persona}) with full citation grounding.`,
-          source: `${nextSteps[0].seatName} · Stage 1`,
-          confidence: 0.93
-        },
-        {
-          id: `ev-${Date.now()}-2`,
-          claim: `Architecture & risk review validated by ${nextSteps[2].seatName} with zero blocking conflicts.`,
-          source: `${nextSteps[2].seatName} · Stage 3`,
-          confidence: 0.9
+          claim: `Initial synthesis dispatched to ${firstPick?.name ?? 'pending pool seat'} based on "${stepDefs[0].requiredCapability}" capability match.`,
+          source: 'One Mind Router',
+          confidence: 0.94
         }
       ],
       contradictions: [
-        'One minor scope tension detected between speed-to-prototype and full multi-device sync — flagged for CEO preference.'
+        'Remaining steps stay unassigned until execution so faster or freshly cooled-down seats can be chosen dynamically.'
       ]
     });
 
     if (!overrideGoal) setGoalInput('');
-    onNotify('info', `One Mind started plan: ${text}`);
+    onNotify('info', `Mission started — Step 1 assigned to ${firstPick?.name ?? 'pool queue'}`);
   };
 
-  const handleAdvancePlan = () => {
-    setMission((prev) => {
-      const nextSteps = prev.steps.map((s) => ({ ...s }));
-      const runningIdx = nextSteps.findIndex((s) => s.status === 'running');
-      const pendingIdx = nextSteps.findIndex((s) => s.status === 'pending');
-
-      if (runningIdx !== -1) {
-        nextSteps[runningIdx] = {
-          ...nextSteps[runningIdx],
-          status: 'done',
-          progress: 100,
-          streamedResult:
-            nextSteps[runningIdx].streamedResult ||
-            `Completed ${nextSteps[runningIdx].label} via ${nextSteps[runningIdx].seatName}.`
-        };
-        if (pendingIdx !== -1) {
-          nextSteps[pendingIdx] = {
-            ...nextSteps[pendingIdx],
-            status: 'running',
-            progress: 58,
-            streamedResult: `Streaming ${nextSteps[pendingIdx].label} from ${nextSteps[pendingIdx].seatName} (${nextSteps[pendingIdx].persona})…`
-          };
-        }
-      } else if (pendingIdx !== -1) {
-        nextSteps[pendingIdx] = {
-          ...nextSteps[pendingIdx],
-          status: 'running',
-          progress: 60,
-          streamedResult: `Streaming ${nextSteps[pendingIdx].label} from ${nextSteps[pendingIdx].seatName}…`
-        };
-      }
-
-      const allDone = nextSteps.every((s) => s.status === 'done');
-      if (allDone) {
-        window.setTimeout(() => setDrawerOpen(true), 120);
-      }
-
-      return { ...prev, steps: nextSteps };
-    });
+  const handleOverrideStepSeat = (stepId: string, nextSeatId: string) => {
+    setEditingStepId(null);
+    if (!nextSeatId) {
+      // Return to Auto (One Mind decides)
+      setMission((prev) => ({
+        ...prev,
+        steps: prev.steps.map((s) =>
+          s.id === stepId ? { ...s, seatId: null, seatName: null } : s
+        )
+      }));
+      return;
+    }
+    const chosen = allSeats.find((s) => s.id === nextSeatId);
+    if (!chosen) return;
+    setMission((prev) => ({
+      ...prev,
+      steps: prev.steps.map((s) =>
+        s.id === stepId ? { ...s, seatId: chosen.id, seatName: chosen.name } : s
+      )
+    }));
+    onNotify('info', `Manually pinned step to ${chosen.name}`);
   };
 
   const handleResolveNeed = (item: NeedsYouItem, approved: boolean) => {
@@ -447,13 +594,14 @@ export function MissionControlTab({
             ? {
                 ...s,
                 status: 'ready',
-                livePreview: 'Session authenticated — ready for One Mind critique tasks.'
+                stagedOverlay: 'In Pool · Waiting for One Mind',
+                livePreview: 'Authenticated and added to Available Pool — ready for dynamic routing.'
               }
             : s
         )
       );
       setFocusedSeatId(item.seatId);
-      onNotify('info', `Authenticated ${item.label.replace(' needs login', '')}`);
+      onNotify('info', `${item.label.replace(' needs login', '')} joined the Available Pool`);
       return;
     }
     onNotify(
@@ -471,19 +619,19 @@ export function MissionControlTab({
       name,
       provider: newSeatProvider,
       url: PROVIDER_URLS[newSeatProvider],
-      department: newSeatDept,
-      persona: newSeatPersona.trim() || 'Specialist',
-      tags: ['Isolated Seat', newSeatProvider],
+      capabilities: PROVIDER_CAPABILITIES[newSeatProvider],
       source: 'web',
       status: 'ready',
-      stagedOverlay: `Mounted isolated partition · Ready as ${newSeatPersona.trim() || 'Specialist'}`,
-      livePreview: `Fresh isolated session (${PROVIDER_URLS[newSeatProvider]}) ready to sign in or receive staged tasks.`
+      assignedRole: null,
+      assignedStepId: null,
+      stagedOverlay: 'In Pool · Waiting for One Mind',
+      livePreview: `Added to Available Pool (${PROVIDER_URLS[newSeatProvider]}). One Mind will assign a role automatically when a matching step runs.`
     };
     setSeats((prev) => [...prev, created]);
     setFocusedSeatId(created.id);
     setNewSeatName('');
     setShowAddSeat(false);
-    onNotify('info', `Added seat "${name}" to ${newSeatDept}`);
+    onNotify('info', `Added "${name}" to Available Pool`);
   };
 
   const handleHandoffToBuild = (e: React.MouseEvent) => {
@@ -500,101 +648,134 @@ export function MissionControlTab({
     onNotify('info', 'Saved Discovery Report & Evidence to local knowledge base');
   };
 
+  const renderSeatCard = (seat: ArmySeat) => (
+    <button
+      key={seat.id}
+      type="button"
+      className={`mc-seat-row ${focusedSeat?.id === seat.id ? 'active' : ''}`}
+      onClick={() => focusContainer(seat.id)}
+    >
+      <div className="mc-seat-top">
+        <div className="mc-seat-ident">
+          <span className={`mc-dot mc-dot-${seat.status}`} title={seat.status} />
+          <span className="mc-seat-name">{seat.name}</span>
+        </div>
+        <span className="mc-seat-kind">{seat.source}</span>
+      </div>
+
+      <div className="mc-seat-persona">
+        {seat.assignedRole ? (
+          <span style={{ color: 'var(--clay-sky)', fontWeight: 700 }}>
+            → {seat.assignedRole}
+          </span>
+        ) : seat.status === 'needs_login' ? (
+          <span style={{ color: 'var(--clay-rose)', fontWeight: 700 }}>login required</span>
+        ) : seat.status === 'cooldown' ? (
+          <span style={{ color: 'var(--clay-amber)', fontWeight: 700 }}>cooldown</span>
+        ) : (
+          <span>free · ready for auto-assign</span>
+        )}
+
+        {seat.assignedRole && seat.source === 'web' && (
+          <span
+            className="mc-release-btn"
+            role="button"
+            tabIndex={0}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              handleReleaseSeat(seat.id);
+            }}
+            onKeyDown={(ev) => {
+              if (ev.key === 'Enter' || ev.key === ' ') {
+                ev.stopPropagation();
+                handleReleaseSeat(seat.id);
+              }
+            }}
+          >
+            Release
+          </span>
+        )}
+      </div>
+
+      <div className="mc-seat-tags">
+        {seat.capabilities.map((cap) => (
+          <span key={cap} className="mc-mini-tag">
+            {cap}
+          </span>
+        ))}
+      </div>
+    </button>
+  );
+
   return (
     <div className="mc-deck-shell" aria-label="Mission Control">
       {/* Main 3-Column Flight Deck */}
       <div className="mc-flight-grid">
-        {/* 1. ARMY (Left Rail) */}
-        <aside className="mc-clay-pane" aria-label="Army roster">
+        {/* 1. ARMY (Left Rail — Dynamic Pool) */}
+        <aside className="mc-clay-pane" aria-label="Army pool">
           <div className="mc-pane-head">
-            <span className="mc-pane-kicker">Army</span>
+            <span className="mc-pane-kicker">Army Pool</span>
             <span className="mc-pill mc-pill-sage">
-              {allSeats.filter((s) => s.status === 'ready' || s.status === 'busy').length}/{allSeats.length} live
+              {allSeats.filter((s) => s.status === 'ready').length} free · {allSeats.length} total
             </span>
           </div>
 
           <div className="mc-pane-body">
-            {seatsByDepartment.map(([dept, deptSeats]) => (
-              <div key={dept} className="mc-dept-group">
-                <div className="mc-dept-label">
-                  <span>{dept}</span>
-                  <span>{deptSeats.length}</span>
-                </div>
-
-                {deptSeats.map((seat) => (
-                  <button
-                    key={seat.id}
-                    type="button"
-                    className={`mc-seat-row ${focusedSeat?.id === seat.id ? 'active' : ''}`}
-                    onClick={() => focusContainer(seat.id)}
-                  >
-                    <div className="mc-seat-top">
-                      <div className="mc-seat-ident">
-                        <span className={`mc-dot mc-dot-${seat.status}`} title={seat.status} />
-                        <span className="mc-seat-name">{seat.name}</span>
-                      </div>
-                      <span className="mc-seat-kind">{seat.source}</span>
-                    </div>
-
-                    <div className="mc-seat-persona">
-                      <span>{seat.status === 'cooldown' ? 'cooldown' : seat.persona}</span>
-                      {seat.status === 'needs_login' && (
-                        <span style={{ color: 'var(--clay-rose)', fontWeight: 700 }}>login</span>
-                      )}
-                    </div>
-
-                    <div className="mc-seat-tags">
-                      {seat.tags.map((tag) => (
-                        <span key={tag} className="mc-mini-tag">
-                          {tag}
-                        </span>
-                      ))}
-                    </div>
-                  </button>
-                ))}
+            {/* Dynamically assigned seats */}
+            <div className="mc-dept-group">
+              <div className="mc-dept-label">
+                <span>Assigned to Mission</span>
+                <span>{assignedSeats.length}</span>
               </div>
-            ))}
+              {assignedSeats.length === 0 ? (
+                <div className="mc-pool-empty">
+                  All seats are free — One Mind will pull from the pool as steps run.
+                </div>
+              ) : (
+                assignedSeats.map(renderSeatCard)
+              )}
+            </div>
+
+            {/* Available unassigned pool */}
+            <div className="mc-dept-group">
+              <div className="mc-dept-label">
+                <span>Available Pool</span>
+                <span>{poolSeats.length}</span>
+              </div>
+              {poolSeats.map(renderSeatCard)}
+            </div>
 
             {showAddSeat && (
               <form className="mc-add-seat-box" onSubmit={handleAddSeat}>
-                <input
-                  type="text"
-                  className="mc-clay-input"
-                  placeholder="Seat name (e.g. Gemini #2)"
-                  value={newSeatName}
-                  onChange={(e) => setNewSeatName(e.target.value)}
-                />
                 <select
                   className="mc-clay-input"
                   value={newSeatProvider}
                   onChange={(e) => setNewSeatProvider(e.target.value as SeatProvider)}
                 >
-                  <option value="Gemini">Gemini</option>
+                  <option value="Gemini">Google Gemini</option>
                   <option value="Claude">Claude</option>
                   <option value="ChatGPT">ChatGPT</option>
                   <option value="Perplexity">Perplexity</option>
                   <option value="NotebookLM">NotebookLM</option>
                   <option value="Grok">Grok</option>
                 </select>
-                <select
-                  className="mc-clay-input"
-                  value={newSeatDept}
-                  onChange={(e) => setNewSeatDept(e.target.value)}
-                >
-                  <option value="Research & Discovery">Research &amp; Discovery</option>
-                  <option value="Engineering">Engineering</option>
-                  <option value="QA & Critique">QA &amp; Critique</option>
-                </select>
                 <input
                   type="text"
                   className="mc-clay-input"
-                  placeholder="Persona (e.g. Researcher)"
-                  value={newSeatPersona}
-                  onChange={(e) => setNewSeatPersona(e.target.value)}
+                  placeholder="Optional label (e.g. Personal Gmail)"
+                  value={newSeatName}
+                  onChange={(e) => setNewSeatName(e.target.value)}
                 />
+                <div style={{ fontSize: 10.5, color: 'var(--clay-text-muted)' }}>
+                  No role needed — One Mind assigns it dynamically.
+                </div>
                 <div style={{ display: 'flex', gap: 6 }}>
-                  <button type="submit" className="mc-clay-btn mc-clay-btn-accent mc-clay-btn-sm" style={{ flex: 1 }}>
-                    Mount seat
+                  <button
+                    type="submit"
+                    className="mc-clay-btn mc-clay-btn-accent mc-clay-btn-sm"
+                    style={{ flex: 1 }}
+                  >
+                    Add to Pool
                   </button>
                   <button
                     type="button"
@@ -615,12 +796,12 @@ export function MissionControlTab({
               style={{ width: '100%' }}
               onClick={() => setShowAddSeat((v) => !v)}
             >
-              + Add seat
+              + Add seat to pool
             </button>
           </div>
         </aside>
 
-        {/* 2. ONE MIND (Center) */}
+        {/* 2. ONE MIND (Center — Just-in-Time Router) */}
         <section className="mc-clay-pane" aria-label="One Mind">
           <div className="mc-pane-head">
             <span className="mc-pane-kicker">One Mind</span>
@@ -628,6 +809,7 @@ export function MissionControlTab({
               {tasks.length > 0 && (
                 <span className="mc-pill mc-pill-lavender">{tasks.length} hub tasks</span>
               )}
+              <span className="mc-pill mc-pill-sky">JIT Auto-Assign</span>
               <button
                 type="button"
                 className="mc-clay-btn mc-clay-btn-sm"
@@ -673,22 +855,22 @@ export function MissionControlTab({
                   </button>
                 </div>
                 <span style={{ fontSize: 11, color: 'var(--clay-text-muted)' }}>
-                  Auto-picks best seat &amp; persona
+                  Decides seat later · returns to pool when done
                 </span>
               </div>
             </form>
 
-            {/* Live Plan & Streaming Results */}
+            {/* Live Plan & Just-in-Time Seat Assignments */}
             <div className="mc-goal-card">
               <div className="mc-goal-header">
                 <div>
                   <div className="mc-goal-quote">“{mission.goal}”</div>
                   <div className="mc-goal-sub">
-                    Plan · {mission.steps.filter((s) => s.status === 'done').length}/{mission.steps.length} steps complete
+                    Plan · {mission.steps.filter((s) => s.status === 'done').length}/{mission.steps.length} complete · future steps stay Auto until started
                   </div>
                 </div>
                 <span className={`mc-pill ${missionFinished ? 'mc-pill-sage' : 'mc-pill-sky'}`}>
-                  {missionFinished ? 'Complete' : 'Running'}
+                  {missionFinished ? 'Complete' : autoRun ? 'Auto-Running' : 'Running'}
                 </span>
               </div>
 
@@ -703,15 +885,53 @@ export function MissionControlTab({
                           <span className="mc-tree-branch">{isLast ? '└' : '├'}</span>
                           <span className="mc-step-title">{step.label}</span>
                           <span className="mc-step-arrow">→</span>
-                          <button
-                            type="button"
-                            className="mc-step-seat"
-                            onClick={() => focusContainer(step.seatId)}
-                            title="Focus this container on Live Stage"
-                          >
-                            {step.seatName}
-                          </button>
-                          <span className="mc-mini-tag">{step.persona}</span>
+
+                          {editingStepId === step.id ? (
+                            <select
+                              className="mc-seat-override-select"
+                              autoFocus
+                              value={step.seatId ?? ''}
+                              onBlur={() => setEditingStepId(null)}
+                              onChange={(ev) => handleOverrideStepSeat(step.id, ev.target.value)}
+                            >
+                              <option value="">Auto (One Mind decides)</option>
+                              {allSeats
+                                .filter((s) => s.status !== 'needs_login')
+                                .map((s) => (
+                                  <option key={s.id} value={s.id}>
+                                    {s.name} ({s.status})
+                                  </option>
+                                ))}
+                            </select>
+                          ) : step.seatName ? (
+                            <button
+                              type="button"
+                              className="mc-step-seat"
+                              onClick={() =>
+                                step.status === 'pending'
+                                  ? setEditingStepId(step.id)
+                                  : step.seatId && focusContainer(step.seatId)
+                              }
+                              title={
+                                step.status === 'pending'
+                                  ? 'Click to change seat or return to Auto'
+                                  : 'Focus this container on Live Stage'
+                              }
+                            >
+                              {step.seatName}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="mc-auto-pill"
+                              onClick={() => setEditingStepId(step.id)}
+                              title="Click to pin a specific seat, or leave on Auto"
+                            >
+                              Auto · One Mind decides
+                            </button>
+                          )}
+
+                          <span className="mc-mini-tag">{step.role}</span>
                         </div>
                         <span className={`mc-step-status-icon ${step.status}`}>{icon}</span>
                       </div>
@@ -732,14 +952,25 @@ export function MissionControlTab({
               </div>
 
               <div className="mc-plan-actions">
-                <button
-                  type="button"
-                  className="mc-clay-btn mc-clay-btn-sm"
-                  disabled={missionFinished}
-                  onClick={handleAdvancePlan}
-                >
-                  {missionFinished ? 'All steps finished ✓' : 'Step forward ⟳'}
-                </button>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="mc-clay-btn mc-clay-btn-sm"
+                    disabled={missionFinished}
+                    onClick={handleAdvancePlan}
+                  >
+                    {missionFinished ? 'All steps finished ✓' : 'Step forward ⟳'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`mc-clay-btn mc-clay-btn-sm ${autoRun ? 'mc-clay-btn-sage' : ''}`}
+                    disabled={missionFinished}
+                    onClick={() => setAutoRun((v) => !v)}
+                  >
+                    {autoRun ? '■ Stop Auto-Run' : '▶ Auto-Run'}
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   className="mc-clay-btn mc-clay-btn-accent mc-clay-btn-sm"
@@ -798,7 +1029,8 @@ export function MissionControlTab({
 
                     <div className="mc-tile-viewport">
                       <div className="mc-stage-overlay">
-                        <strong>One Mind:</strong> {seat.stagedOverlay}
+                        <strong>{seat.assignedRole ? 'One Mind:' : 'Pool:'}</strong>{' '}
+                        {seat.stagedOverlay}
                       </div>
 
                       {isElectron ? (
@@ -849,7 +1081,8 @@ export function MissionControlTab({
                         </span>
                         <div>
                           <div className="mc-tile-title">
-                            {focusedSeat.name} · {focusedSeat.persona}
+                            {focusedSeat.name}
+                            {focusedSeat.assignedRole ? ` · ${focusedSeat.assignedRole}` : ' · In Pool'}
                           </div>
                           <div className="mc-tile-url">
                             persist:container-{focusedSeat.id} · {focusedSeat.url}
@@ -870,7 +1103,8 @@ export function MissionControlTab({
 
                     <div className="mc-tile-viewport">
                       <div className="mc-stage-overlay">
-                        <strong>One Mind Overlay:</strong> {focusedSeat.stagedOverlay}
+                        <strong>{focusedSeat.assignedRole ? 'One Mind Overlay:' : 'Pool Status:'}</strong>{' '}
+                        {focusedSeat.stagedOverlay}
                       </div>
 
                       {isElectron ? (
@@ -887,11 +1121,13 @@ export function MissionControlTab({
                       )}
 
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                        <span className="mc-pill">{focusedSeat.department}</span>
+                        <span className="mc-pill">
+                          {focusedSeat.assignedRole ? `Assigned: ${focusedSeat.assignedRole}` : 'Available Pool'}
+                        </span>
                         <div style={{ display: 'flex', gap: 6 }}>
-                          {focusedSeat.tags.map((t) => (
-                            <span key={t} className="mc-mini-tag">
-                              {t}
+                          {focusedSeat.capabilities.map((c) => (
+                            <span key={c} className="mc-mini-tag">
+                              {c}
                             </span>
                           ))}
                         </div>
