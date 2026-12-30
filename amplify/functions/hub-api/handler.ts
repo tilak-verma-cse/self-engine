@@ -196,8 +196,12 @@ export async function handler(event: APIGatewayProxyEventV2): Promise<APIGateway
     hub.handleHttpRequest(reqStream, res).catch(reject);
   });
 
-  if (!responseHeaders['access-control-allow-origin']) {
-    responseHeaders['access-control-allow-origin'] = '*';
+  // Lambda Function URL's built-in CORS config already injects Access-Control-Allow-* headers;
+  // strip duplicates emitted by HubServer so browsers never see multiple values.
+  for (const key of Object.keys(responseHeaders)) {
+    if (key.startsWith('access-control-')) {
+      delete responseHeaders[key];
+    }
   }
 
   return {
