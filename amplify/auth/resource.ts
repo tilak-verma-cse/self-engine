@@ -16,11 +16,11 @@ export const auth = defineAuth({
       },
       callbackUrls: [
         'http://localhost:5173',
-        'https://main.amplifyapp.com'
+        'https://main.d1irn4a9zj5ty0.amplifyapp.com'
       ],
       logoutUrls: [
         'http://localhost:5173',
-        'https://main.amplifyapp.com'
+        'https://main.d1irn4a9zj5ty0.amplifyapp.com'
       ]
     }
   }

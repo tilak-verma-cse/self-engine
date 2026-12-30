@@ -109,12 +109,16 @@ export function normalizeHubUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
 
+const DEFAULT_HUB_API_URL = normalizeHubUrl(
+  (import.meta.env.VITE_HUB_API_URL as string | undefined) ?? ''
+);
+
 export function getHubUrl(): string {
   try {
     const raw = window.localStorage.getItem(HUB_URL_STORAGE_KEY);
-    return raw ? normalizeHubUrl(raw) : '';
+    return raw ? normalizeHubUrl(raw) : DEFAULT_HUB_API_URL;
   } catch {
-    return '';
+    return DEFAULT_HUB_API_URL;
   }
 }
 
