@@ -33,9 +33,10 @@ backend.hubApi.addEnvironment('COGNITO_CLIENT_ID', backend.auth.resources.userPo
 const fnUrl = fn.addFunctionUrl({
   authType: FunctionUrlAuthType.NONE,
   cors: {
-    allowedOrigins: ['*'],
+    allowedOrigins: ['https://main.d1irn4a9zj5ty0.amplifyapp.com', 'http://localhost:5173'],
     allowedMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as never,
-    allowedHeaders: ['authorization', 'content-type']
+    allowedHeaders: ['authorization', 'content-type'],
+    allowCredentials: true
   }
 });
 
