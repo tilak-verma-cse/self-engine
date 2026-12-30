@@ -34,7 +34,7 @@ const fnUrl = fn.addFunctionUrl({
   authType: FunctionUrlAuthType.NONE,
   cors: {
     allowedOrigins: ['*'],
-    allowedMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'] as never,
+    allowedMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as never,
     allowedHeaders: ['authorization', 'content-type']
   }
 });
