@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -138,8 +139,8 @@ export function createDesktopShell(options: DesktopShellOptions): {
     mainWindow = new options.electron.BrowserWindow({
       width: 1440,
       height: 900,
-      title: 'Self Engine Desktop — Web AI Containers',
-      backgroundColor: '#0b0e14',
+      title: 'Self Engine — Mission Control',
+      backgroundColor: '#17191f',
       webPreferences: {
         preload: preloadPath,
         contextIsolation: true,
@@ -149,7 +150,8 @@ export function createDesktopShell(options: DesktopShellOptions): {
       },
     });
 
-    void mainWindow.loadFile(rendererPath);
+    const dashboardIndex = path.resolve(currentDir, '..', '..', 'dashboard', 'dist', 'index.html');
+    void mainWindow.loadFile(existsSync(dashboardIndex) ? dashboardIndex : rendererPath);
     mainWindow.on('closed', () => {
       mainWindow = null;
     });
