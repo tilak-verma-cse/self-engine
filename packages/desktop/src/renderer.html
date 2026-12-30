@@ -1,31 +1,36 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" style="background-color: #0B0C0E">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Self Engine Desktop — Web AI Containers</title>
     <style>
       :root {
-        --bg: #0b0e14;
-        --panel: #131822;
-        --border: #252c3b;
-        --text: #e6edf3;
-        --muted: #8b949e;
-        --accent: #3b82f6;
-        --ok: #22c55e;
-        --warn: #f59e0b;
-        --err: #ef4444;
+        --bg: #0B0C0E;
+        --panel: #121317;
+        --elevated: #181A20;
+        --border: rgba(255, 255, 255, 0.08);
+        --border-strong: rgba(255, 255, 255, 0.14);
+        --text: #F4F5F7;
+        --muted: #9CA3AF;
+        --accent: #6366F1;
+        --accent-hover: #818CF8;
+        --accent-soft: rgba(99, 102, 241, 0.14);
+        --ok: #22C55E;
+        --warn: #F59E0B;
+        --err: #EF4444;
       }
       * { box-sizing: border-box; }
       body {
         margin: 0;
-        font-family: Inter, system-ui, -apple-system, sans-serif;
+        font-family: 'Inter', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
         background: var(--bg);
         color: var(--text);
         height: 100vh;
         display: grid;
-        grid-template-columns: 280px 1fr;
+        grid-template-columns: 264px 1fr;
         overflow: hidden;
+        -webkit-font-smoothing: antialiased;
       }
       aside {
         background: var(--panel);
@@ -37,9 +42,11 @@
         overflow-y: auto;
       }
       aside h1 {
-        font-size: 14px;
+        font-size: 13px;
+        font-weight: 600;
         margin: 0 0 4px;
-        letter-spacing: 0.02em;
+        letter-spacing: -0.01em;
+        color: var(--text);
       }
       .container-list {
         display: flex;
@@ -51,13 +58,17 @@
         border-radius: 8px;
         padding: 8px 10px;
         cursor: pointer;
-        background: transparent;
+        background: var(--elevated);
         color: inherit;
         text-align: left;
+        transition: border-color 0.14s ease, background 0.14s ease;
+      }
+      .container-item:hover {
+        border-color: var(--border-strong);
       }
       .container-item.active {
         border-color: var(--accent);
-        background: rgba(59, 130, 246, 0.12);
+        background: var(--accent-soft);
       }
       .row {
         display: flex;
@@ -66,13 +77,14 @@
         gap: 6px;
       }
       .dot {
-        width: 8px;
-        height: 8px;
+        width: 6px;
+        height: 6px;
         border-radius: 50%;
         display: inline-block;
+        flex-shrink: 0;
       }
       .dot.ready { background: var(--ok); }
-      .dot.busy { background: var(--accent); }
+      .dot.busy { background: var(--accent-hover); }
       .dot.cooldown, .dot.needs_login { background: var(--warn); }
       .dot.error { background: var(--err); }
       .meta {
@@ -90,38 +102,41 @@
         font-size: 10px;
         padding: 2px 6px;
         border-radius: 999px;
-        background: #1f2937;
-        color: #cbd5e1;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        color: var(--muted);
       }
       main {
         display: flex;
         flex-direction: column;
         height: 100vh;
         min-width: 0;
+        background: var(--bg);
       }
       #bridge-banner {
         padding: 10px 14px;
         border-bottom: 1px solid var(--border);
-        background: #111827;
+        background: var(--panel);
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 12px;
-        font-size: 13px;
+        font-size: 12.5px;
+        color: var(--text);
       }
       #bridge-banner.needs_user_action {
-        background: rgba(245, 158, 11, 0.16);
-        border-bottom-color: var(--warn);
+        background: rgba(245, 158, 11, 0.12);
+        border-bottom-color: rgba(245, 158, 11, 0.35);
       }
       .workspace {
         flex: 1;
         display: grid;
-        grid-template-columns: 1fr 290px;
+        grid-template-columns: 1fr 280px;
         min-height: 0;
       }
       #webview-host {
         position: relative;
-        background: #0f141c;
+        background: var(--bg);
         min-height: 0;
       }
       webview {
@@ -155,18 +170,31 @@
         border: 1px solid var(--border);
         border-radius: 6px;
         padding: 6px 8px;
+        outline: none;
+      }
+      input:focus, textarea:focus, select:focus {
+        border-color: var(--accent);
       }
       button {
         border: 1px solid var(--border);
-        background: #1d2534;
+        background: var(--elevated);
         color: var(--text);
         border-radius: 6px;
         padding: 6px 10px;
         cursor: pointer;
+        transition: background 0.14s ease, border-color 0.14s ease;
+      }
+      button:hover {
+        border-color: var(--border-strong);
       }
       button.primary {
         background: var(--accent);
         border-color: var(--accent);
+        color: #ffffff;
+      }
+      button.primary:hover {
+        background: var(--accent-hover);
+        border-color: var(--accent-hover);
       }
     </style>
   </head>

@@ -140,7 +140,7 @@ export function createDesktopShell(options: DesktopShellOptions): {
       width: 1440,
       height: 900,
       title: 'Self Engine — Mission Control',
-      backgroundColor: '#17191f',
+      backgroundColor: '#0B0C0E',
       webPreferences: {
         preload: preloadPath,
         contextIsolation: true,
