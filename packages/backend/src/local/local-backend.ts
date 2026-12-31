@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
+import type { DatabaseSync as DatabaseSyncType, StatementSync } from 'node:sqlite';
 import {
   parseMentions,
   type BoardMessage,
@@ -52,6 +52,7 @@ const { DatabaseSync } = sqliteMod;
 export class LocalBackend implements SwarmBackend {
   readonly mode = 'local' as const;
   private readonly db: DatabaseSyncType;
+  private readonly stmtCache = new Map<string, StatementSync>();
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -70,7 +71,17 @@ export class LocalBackend implements SwarmBackend {
     return this.db;
   }
 
+  private stmt(sql: string): StatementSync {
+    let cached = this.stmtCache.get(sql);
+    if (!cached) {
+      cached = this.db.prepare(sql);
+      this.stmtCache.set(sql, cached);
+    }
+    return cached;
+  }
+
   close(): void {
+    this.stmtCache.clear();
     this.db.close();
   }
 
@@ -321,9 +332,9 @@ export class LocalBackend implements SwarmBackend {
 
   private resolveProjectIdSync(projectId?: string): string {
     if (projectId) return projectId;
-    const row = this.db
-      .prepare('SELECT id FROM projects ORDER BY created_at ASC LIMIT 1')
-      .get() as SqlRow | undefined;
+    const row = this.stmt('SELECT id FROM projects ORDER BY created_at ASC LIMIT 1').get() as
+      | SqlRow
+      | undefined;
     if (row) return String(row.id);
     const created = this.ensureDefaultProjectSync();
     return created.id;
@@ -489,7 +500,7 @@ export class LocalBackend implements SwarmBackend {
   }
 
   async getWorker(workerId: string): Promise<WorkerProfile | null> {
-    const row = this.db.prepare('SELECT * FROM workers WHERE id = ?').get(workerId) as
+    const row = this.stmt('SELECT * FROM workers WHERE id = ?').get(workerId) as
       | SqlRow
       | undefined;
     return row ? this.mapWorker(row) : null;
@@ -634,9 +645,11 @@ export class LocalBackend implements SwarmBackend {
     if (!existing) throw new Error(`Worker not found: ${workerId}`);
 
     const nextActiveTaskId = activeTaskId !== undefined ? activeTaskId : existing.activeTaskId;
-    this.db
-      .prepare('UPDATE workers SET last_heartbeat_at = ?, active_task_id = ? WHERE id = ?')
-      .run(nowIso, nextActiveTaskId, workerId);
+    this.stmt('UPDATE workers SET last_heartbeat_at = ?, active_task_id = ? WHERE id = ?').run(
+      nowIso,
+      nextActiveTaskId,
+      workerId
+    );
     return { ...existing, lastHeartbeatAt: nowIso, activeTaskId: nextActiveTaskId };
   }
 
@@ -645,9 +658,10 @@ export class LocalBackend implements SwarmBackend {
     if (!existing) return null;
     if (existing.status === 'quarantined') return existing;
     const nowIso = new Date().toISOString();
-    this.db
-      .prepare("UPDATE workers SET status = 'offline', last_heartbeat_at = ? WHERE id = ?")
-      .run(nowIso, workerId);
+    this.stmt("UPDATE workers SET status = 'offline', last_heartbeat_at = ? WHERE id = ?").run(
+      nowIso,
+      workerId
+    );
     return { ...existing, status: 'offline', lastHeartbeatAt: nowIso };
   }
 
@@ -809,7 +823,7 @@ export class LocalBackend implements SwarmBackend {
   }
 
   async getTask(taskId: string): Promise<TaskRecord | null> {
-    const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId) as
+    const row = this.stmt('SELECT * FROM tasks WHERE id = ?').get(taskId) as
       | SqlRow
       | undefined;
     return row ? this.mapTask(row) : null;
@@ -900,9 +914,10 @@ export class LocalBackend implements SwarmBackend {
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
 
-      const workerRow = this.db
-        .prepare('SELECT * FROM workers WHERE id = ? AND project_id = ?')
-        .get(workerId, projectId) as SqlRow | undefined;
+      const workerRow = this.stmt('SELECT * FROM workers WHERE id = ? AND project_id = ?').get(
+        workerId,
+        projectId
+      ) as SqlRow | undefined;
       if (!workerRow) return null;
 
       let worker = this.mapWorker(workerRow);
@@ -911,23 +926,21 @@ export class LocalBackend implements SwarmBackend {
         worker.cooldownUntil &&
         worker.cooldownUntil <= nowIso
       ) {
-        this.db
-          .prepare("UPDATE workers SET status = 'idle', cooldown_until = NULL WHERE id = ?")
-          .run(worker.id);
+        this.stmt("UPDATE workers SET status = 'idle', cooldown_until = NULL WHERE id = ?").run(
+          worker.id
+        );
         worker = { ...worker, status: 'idle', cooldownUntil: null };
       }
 
       if (worker.status !== 'idle') return null;
 
-      const queuedRows = this.db
-        .prepare(
-          `SELECT * FROM tasks
+      const queuedRows = this.stmt(
+        `SELECT * FROM tasks
            WHERE project_id = ? AND status = 'queued'
            ORDER BY created_at ASC, id ASC`
-        )
-        .all(projectId) as SqlRow[];
+      ).all(projectId) as SqlRow[];
 
-      const depStmt = this.db.prepare('SELECT status FROM tasks WHERE id = ?');
+      const depStmt = this.stmt('SELECT status FROM tasks WHERE id = ?');
       const isDependencyVerified = (depId: string): boolean => {
         const dep = depStmt.get(depId) as SqlRow | undefined;
         return Boolean(dep && dep.status === 'verified');
@@ -942,27 +955,23 @@ export class LocalBackend implements SwarmBackend {
         const leaseExpiresAt = new Date(nowMs + candidate.leaseTtlSec * 1000).toISOString();
         const attemptCount = candidate.attemptCount + 1;
 
-        this.db
-          .prepare(
-            `UPDATE tasks
+        this.stmt(
+          `UPDATE tasks
              SET status = 'leased',
                  assigned_worker_id = ?,
                  lease_expires_at = ?,
                  attempt_count = ?,
                  updated_at = ?
              WHERE id = ?`
-          )
-          .run(worker.id, leaseExpiresAt, attemptCount, nowIso, candidate.id);
+        ).run(worker.id, leaseExpiresAt, attemptCount, nowIso, candidate.id);
 
-        this.db
-          .prepare(
-            `UPDATE workers
+        this.stmt(
+          `UPDATE workers
              SET status = 'busy',
                  active_task_id = ?,
                  last_heartbeat_at = ?
              WHERE id = ?`
-          )
-          .run(candidate.id, nowIso, worker.id);
+        ).run(candidate.id, nowIso, worker.id);
 
         return {
           ...candidate,

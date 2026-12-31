@@ -11,7 +11,7 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm -w @self-engine/protocol run build && npm -w @self-engine/storage run build && npm -w @self-engine/backend run build && npm -w @self-engine/mcp-server run build && npm -w @self-engine/worker run build && npm -w @self-engine/dashboard run build",
+    "build": "npm -w @self-engine/protocol run build && npm -w @self-engine/storage run build && npm -w @self-engine/backend run build && npm -w @self-engine/mcp-server run build && npm -w @self-engine/worker run build && npm -w @self-engine/dashboard run build && npm -w @self-engine/desktop run build",
     "test": "vitest run",
     "dev:hub": "tsx packages/backend/src/local/cli.ts start",
     "load-test": "tsx scripts/load-test-100.ts"

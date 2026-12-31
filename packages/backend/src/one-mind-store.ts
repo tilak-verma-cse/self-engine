@@ -1,4 +1,4 @@
-import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
+import type { DatabaseSync as DatabaseSyncType, StatementSync } from 'node:sqlite';
 import type {
   DiscoveryMission,
   EvidenceRubric,
@@ -39,6 +39,10 @@ export interface OneMindStore {
 
 export class SqliteDiscoveryStore implements DiscoveryStore {
   private readonly db: DatabaseSyncType;
+  private readonly stmtGet: StatementSync;
+  private readonly stmtList: StatementSync;
+  private readonly stmtSave: StatementSync;
+  private readonly stmtDelete: StatementSync;
 
   constructor(db: DatabaseSyncType) {
     this.db = db;
@@ -56,51 +60,51 @@ export class SqliteDiscoveryStore implements DiscoveryStore {
       CREATE INDEX IF NOT EXISTS idx_discovery_missions_updated
         ON discovery_missions(updated_at DESC);
     `);
+    this.stmtGet = this.db.prepare('SELECT payload FROM discovery_missions WHERE id = ?');
+    this.stmtList = this.db.prepare(
+      'SELECT payload FROM discovery_missions ORDER BY updated_at DESC'
+    );
+    this.stmtSave = this.db.prepare(
+      `INSERT INTO discovery_missions (
+        id, title, prompt, stage, status, payload, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        title = excluded.title,
+        prompt = excluded.prompt,
+        stage = excluded.stage,
+        status = excluded.status,
+        payload = excluded.payload,
+        updated_at = excluded.updated_at`
+    );
+    this.stmtDelete = this.db.prepare('DELETE FROM discovery_missions WHERE id = ?');
   }
 
   get(id: string): DiscoveryMission | undefined {
-    const row = this.db
-      .prepare('SELECT payload FROM discovery_missions WHERE id = ?')
-      .get(id) as SqlRow | undefined;
+    const row = this.stmtGet.get(id) as SqlRow | undefined;
     if (!row) return undefined;
     return JSON.parse(String(row.payload)) as DiscoveryMission;
   }
 
   list(): DiscoveryMission[] {
-    const rows = this.db
-      .prepare('SELECT payload FROM discovery_missions ORDER BY updated_at DESC')
-      .all() as SqlRow[];
+    const rows = this.stmtList.all() as SqlRow[];
     return rows.map((r) => JSON.parse(String(r.payload)) as DiscoveryMission);
   }
 
   save(mission: DiscoveryMission): void {
-    this.db
-      .prepare(
-        `INSERT INTO discovery_missions (
-          id, title, prompt, stage, status, payload, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          title = excluded.title,
-          prompt = excluded.prompt,
-          stage = excluded.stage,
-          status = excluded.status,
-          payload = excluded.payload,
-          updated_at = excluded.updated_at`
-      )
-      .run(
-        mission.id,
-        mission.title,
-        mission.prompt,
-        mission.stage,
-        mission.status,
-        JSON.stringify(mission),
-        mission.createdAt,
-        mission.updatedAt
-      );
+    this.stmtSave.run(
+      mission.id,
+      mission.title,
+      mission.prompt,
+      mission.stage,
+      mission.status,
+      JSON.stringify(mission),
+      mission.createdAt,
+      mission.updatedAt
+    );
   }
 
   delete(id: string): boolean {
-    const info = this.db.prepare('DELETE FROM discovery_missions WHERE id = ?').run(id);
+    const info = this.stmtDelete.run(id);
     return Number(info.changes ?? 0) > 0;
   }
 }
@@ -109,9 +113,142 @@ export class SqliteOneMindStore implements OneMindStore {
   private readonly db: DatabaseSyncType;
   private txDepth = 0;
 
+  private readonly stmtGetMeta: StatementSync;
+  private readonly stmtSetMeta: StatementSync;
+  private readonly stmtListSeats: StatementSync;
+  private readonly stmtGetSeat: StatementSync;
+  private readonly stmtSaveSeat: StatementSync;
+  private readonly stmtDeleteSeat: StatementSync;
+  private readonly stmtListMissions: StatementSync;
+  private readonly stmtListStepsByProject: StatementSync;
+  private readonly stmtGetMission: StatementSync;
+  private readonly stmtListStepsByMission: StatementSync;
+  private readonly stmtSaveMission: StatementSync;
+  private readonly stmtDeleteStepsByMission: StatementSync;
+  private readonly stmtInsertStep: StatementSync;
+  private readonly stmtListNeedsYouAll: StatementSync;
+  private readonly stmtListNeedsYouByStatus: StatementSync;
+  private readonly stmtGetNeedsYou: StatementSync;
+  private readonly stmtSaveNeedsYou: StatementSync;
+
   constructor(db: DatabaseSyncType) {
     this.db = db;
     this.initSchema();
+
+    this.stmtGetMeta = this.db.prepare(
+      'SELECT value FROM one_mind_meta WHERE project_id = ? AND key = ?'
+    );
+    this.stmtSetMeta = this.db.prepare(
+      `INSERT INTO one_mind_meta (project_id, key, value)
+       VALUES (?, ?, ?)
+       ON CONFLICT(project_id, key) DO UPDATE SET value = excluded.value`
+    );
+    this.stmtListSeats = this.db.prepare(
+      'SELECT * FROM one_mind_seats WHERE project_id = ? ORDER BY created_at ASC, rowid ASC'
+    );
+    this.stmtGetSeat = this.db.prepare('SELECT * FROM one_mind_seats WHERE id = ?');
+    this.stmtSaveSeat = this.db.prepare(
+      `INSERT INTO one_mind_seats (
+        id, project_id, name, provider, url, capabilities, source, status,
+        tier_rank, assigned_role, assigned_step_id, cooldown_until,
+        staged_overlay, live_preview, stage_checks, worker_id, container_id,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        provider = excluded.provider,
+        url = excluded.url,
+        capabilities = excluded.capabilities,
+        source = excluded.source,
+        status = excluded.status,
+        tier_rank = excluded.tier_rank,
+        assigned_role = excluded.assigned_role,
+        assigned_step_id = excluded.assigned_step_id,
+        cooldown_until = excluded.cooldown_until,
+        staged_overlay = excluded.staged_overlay,
+        live_preview = excluded.live_preview,
+        stage_checks = excluded.stage_checks,
+        worker_id = excluded.worker_id,
+        container_id = excluded.container_id,
+        updated_at = excluded.updated_at`
+    );
+    this.stmtDeleteSeat = this.db.prepare('DELETE FROM one_mind_seats WHERE id = ?');
+    this.stmtListMissions = this.db.prepare(
+      'SELECT * FROM one_mind_missions WHERE project_id = ? ORDER BY created_at DESC, rowid DESC'
+    );
+    this.stmtListStepsByProject = this.db.prepare(
+      `SELECT s.* FROM one_mind_mission_steps s
+       INNER JOIN one_mind_missions m ON m.id = s.mission_id
+       WHERE m.project_id = ?
+       ORDER BY s.mission_id ASC, s.order_index ASC`
+    );
+    this.stmtGetMission = this.db.prepare('SELECT * FROM one_mind_missions WHERE id = ?');
+    this.stmtListStepsByMission = this.db.prepare(
+      'SELECT * FROM one_mind_mission_steps WHERE mission_id = ? ORDER BY order_index ASC'
+    );
+    this.stmtSaveMission = this.db.prepare(
+      `INSERT INTO one_mind_missions (
+        id, project_id, goal, kind, status, discovery_mission_id,
+        handoff_swarm_task_id, summary, evidence, contradictions,
+        rubric, saved_to_kb, saved_brain_key, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        goal = excluded.goal,
+        kind = excluded.kind,
+        status = excluded.status,
+        discovery_mission_id = excluded.discovery_mission_id,
+        handoff_swarm_task_id = excluded.handoff_swarm_task_id,
+        summary = excluded.summary,
+        evidence = excluded.evidence,
+        contradictions = excluded.contradictions,
+        rubric = excluded.rubric,
+        saved_to_kb = excluded.saved_to_kb,
+        saved_brain_key = excluded.saved_brain_key,
+        updated_at = excluded.updated_at`
+    );
+    this.stmtDeleteStepsByMission = this.db.prepare(
+      'DELETE FROM one_mind_mission_steps WHERE mission_id = ?'
+    );
+    this.stmtInsertStep = this.db.prepare(
+      `INSERT INTO one_mind_mission_steps (
+        id, mission_id, order_index, label, required_capability, role,
+        seat_id, seat_name, pinned_seat_id, auto_routed,
+        routing_confidence, routing_latency_ms, routing_source,
+        status, progress, streamed_result, output_chunks,
+        started_at, completed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    this.stmtListNeedsYouAll = this.db.prepare(
+      'SELECT * FROM one_mind_needs_you WHERE project_id = ? ORDER BY created_at ASC, rowid ASC'
+    );
+    this.stmtListNeedsYouByStatus = this.db.prepare(
+      'SELECT * FROM one_mind_needs_you WHERE project_id = ? AND status = ? ORDER BY created_at ASC, rowid ASC'
+    );
+    this.stmtGetNeedsYou = this.db.prepare('SELECT * FROM one_mind_needs_you WHERE id = ?');
+    this.stmtSaveNeedsYou = this.db.prepare(
+      `INSERT INTO one_mind_needs_you (
+        id, project_id, kind, status, label, code, seat_id, mission_id,
+        step_id, task_id, approval_id, tool_name, tool_tier, tool_args,
+        safety_decision, tool_result, decision_note, created_at, resolved_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        kind = excluded.kind,
+        status = excluded.status,
+        label = excluded.label,
+        code = excluded.code,
+        seat_id = excluded.seat_id,
+        mission_id = excluded.mission_id,
+        step_id = excluded.step_id,
+        task_id = excluded.task_id,
+        approval_id = excluded.approval_id,
+        tool_name = excluded.tool_name,
+        tool_tier = excluded.tool_tier,
+        tool_args = excluded.tool_args,
+        safety_decision = excluded.safety_decision,
+        tool_result = excluded.tool_result,
+        decision_note = excluded.decision_note,
+        resolved_at = excluded.resolved_at`
+    );
   }
 
   private initSchema(): void {
@@ -244,20 +381,12 @@ export class SqliteOneMindStore implements OneMindStore {
   }
 
   getMeta(projectId: string, key: string): string | null {
-    const row = this.db
-      .prepare('SELECT value FROM one_mind_meta WHERE project_id = ? AND key = ?')
-      .get(projectId, key) as SqlRow | undefined;
+    const row = this.stmtGetMeta.get(projectId, key) as SqlRow | undefined;
     return row ? String(row.value) : null;
   }
 
   setMeta(projectId: string, key: string, value: string): void {
-    this.db
-      .prepare(
-        `INSERT INTO one_mind_meta (project_id, key, value)
-         VALUES (?, ?, ?)
-         ON CONFLICT(project_id, key) DO UPDATE SET value = excluded.value`
-      )
-      .run(projectId, key, value);
+    this.stmtSetMeta.run(projectId, key, value);
   }
 
   private mapSeat(row: SqlRow): OneMindSeat {
@@ -285,71 +414,41 @@ export class SqliteOneMindStore implements OneMindStore {
   }
 
   listSeats(projectId: string): OneMindSeat[] {
-    const rows = this.db
-      .prepare('SELECT * FROM one_mind_seats WHERE project_id = ? ORDER BY created_at ASC, rowid ASC')
-      .all(projectId) as SqlRow[];
+    const rows = this.stmtListSeats.all(projectId) as SqlRow[];
     return rows.map((r) => this.mapSeat(r));
   }
 
   getSeat(id: string): OneMindSeat | null {
-    const row = this.db.prepare('SELECT * FROM one_mind_seats WHERE id = ?').get(id) as
-      | SqlRow
-      | undefined;
+    const row = this.stmtGetSeat.get(id) as SqlRow | undefined;
     return row ? this.mapSeat(row) : null;
   }
 
   saveSeat(seat: OneMindSeat): void {
-    this.db
-      .prepare(
-        `INSERT INTO one_mind_seats (
-          id, project_id, name, provider, url, capabilities, source, status,
-          tier_rank, assigned_role, assigned_step_id, cooldown_until,
-          staged_overlay, live_preview, stage_checks, worker_id, container_id,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          name = excluded.name,
-          provider = excluded.provider,
-          url = excluded.url,
-          capabilities = excluded.capabilities,
-          source = excluded.source,
-          status = excluded.status,
-          tier_rank = excluded.tier_rank,
-          assigned_role = excluded.assigned_role,
-          assigned_step_id = excluded.assigned_step_id,
-          cooldown_until = excluded.cooldown_until,
-          staged_overlay = excluded.staged_overlay,
-          live_preview = excluded.live_preview,
-          stage_checks = excluded.stage_checks,
-          worker_id = excluded.worker_id,
-          container_id = excluded.container_id,
-          updated_at = excluded.updated_at`
-      )
-      .run(
-        seat.id,
-        seat.projectId,
-        seat.name,
-        seat.provider,
-        seat.url,
-        JSON.stringify(seat.capabilities),
-        seat.source,
-        seat.status,
-        seat.tierRank,
-        seat.assignedRole,
-        seat.assignedStepId,
-        seat.cooldownUntil,
-        seat.stagedOverlay,
-        seat.livePreview,
-        JSON.stringify(seat.stageChecks),
-        seat.workerId ?? null,
-        seat.containerId ?? null,
-        seat.createdAt,
-        seat.updatedAt
-      );
+    this.stmtSaveSeat.run(
+      seat.id,
+      seat.projectId,
+      seat.name,
+      seat.provider,
+      seat.url,
+      JSON.stringify(seat.capabilities),
+      seat.source,
+      seat.status,
+      seat.tierRank,
+      seat.assignedRole,
+      seat.assignedStepId,
+      seat.cooldownUntil,
+      seat.stagedOverlay,
+      seat.livePreview,
+      JSON.stringify(seat.stageChecks),
+      seat.workerId ?? null,
+      seat.containerId ?? null,
+      seat.createdAt,
+      seat.updatedAt
+    );
   }
 
   deleteSeat(id: string): boolean {
-    const info = this.db.prepare('DELETE FROM one_mind_seats WHERE id = ?').run(id);
+    const info = this.stmtDeleteSeat.run(id);
     return Number(info.changes ?? 0) > 0;
   }
 
@@ -407,33 +506,31 @@ export class SqliteOneMindStore implements OneMindStore {
   }
 
   listMissions(projectId: string): OneMindMission[] {
-    const missionRows = this.db
-      .prepare(
-        'SELECT * FROM one_mind_missions WHERE project_id = ? ORDER BY created_at DESC, rowid DESC'
-      )
-      .all(projectId) as SqlRow[];
+    const missionRows = this.stmtListMissions.all(projectId) as SqlRow[];
     if (missionRows.length === 0) return [];
 
-    const stepStmt = this.db.prepare(
-      'SELECT * FROM one_mind_mission_steps WHERE mission_id = ? ORDER BY order_index ASC'
-    );
+    const allStepRows = this.stmtListStepsByProject.all(projectId) as SqlRow[];
+    const stepsByMission = new Map<string, MissionStep[]>();
+    for (const sRow of allStepRows) {
+      const step = this.mapStep(sRow);
+      let list = stepsByMission.get(step.missionId);
+      if (!list) {
+        list = [];
+        stepsByMission.set(step.missionId, list);
+      }
+      list.push(step);
+    }
+
     return missionRows.map((mRow) => {
-      const stepRows = stepStmt.all(String(mRow.id)) as SqlRow[];
-      return this.mapMission(
-        mRow,
-        stepRows.map((s) => this.mapStep(s))
-      );
+      const missionId = String(mRow.id);
+      return this.mapMission(mRow, stepsByMission.get(missionId) ?? []);
     });
   }
 
   getMission(id: string): OneMindMission | null {
-    const mRow = this.db.prepare('SELECT * FROM one_mind_missions WHERE id = ?').get(id) as
-      | SqlRow
-      | undefined;
+    const mRow = this.stmtGetMission.get(id) as SqlRow | undefined;
     if (!mRow) return null;
-    const stepRows = this.db
-      .prepare('SELECT * FROM one_mind_mission_steps WHERE mission_id = ? ORDER BY order_index ASC')
-      .all(id) as SqlRow[];
+    const stepRows = this.stmtListStepsByMission.all(id) as SqlRow[];
     return this.mapMission(
       mRow,
       stepRows.map((s) => this.mapStep(s))
@@ -442,57 +539,27 @@ export class SqliteOneMindStore implements OneMindStore {
 
   saveMission(mission: OneMindMission): void {
     this.withTransaction(() => {
-      this.db
-        .prepare(
-          `INSERT INTO one_mind_missions (
-            id, project_id, goal, kind, status, discovery_mission_id,
-            handoff_swarm_task_id, summary, evidence, contradictions,
-            rubric, saved_to_kb, saved_brain_key, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET
-            goal = excluded.goal,
-            kind = excluded.kind,
-            status = excluded.status,
-            discovery_mission_id = excluded.discovery_mission_id,
-            handoff_swarm_task_id = excluded.handoff_swarm_task_id,
-            summary = excluded.summary,
-            evidence = excluded.evidence,
-            contradictions = excluded.contradictions,
-            rubric = excluded.rubric,
-            saved_to_kb = excluded.saved_to_kb,
-            saved_brain_key = excluded.saved_brain_key,
-            updated_at = excluded.updated_at`
-        )
-        .run(
-          mission.id,
-          mission.projectId,
-          mission.goal,
-          mission.kind,
-          mission.status,
-          mission.discoveryMissionId,
-          mission.handoffSwarmTaskId,
-          mission.summary,
-          JSON.stringify(mission.evidence),
-          JSON.stringify(mission.contradictions),
-          mission.rubric ? JSON.stringify(mission.rubric) : null,
-          mission.savedToKb ? 1 : 0,
-          mission.savedBrainKey,
-          mission.createdAt,
-          mission.updatedAt
-        );
-
-      this.db.prepare('DELETE FROM one_mind_mission_steps WHERE mission_id = ?').run(mission.id);
-      const insertStep = this.db.prepare(
-        `INSERT INTO one_mind_mission_steps (
-          id, mission_id, order_index, label, required_capability, role,
-          seat_id, seat_name, pinned_seat_id, auto_routed,
-          routing_confidence, routing_latency_ms, routing_source,
-          status, progress, streamed_result, output_chunks,
-          started_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      this.stmtSaveMission.run(
+        mission.id,
+        mission.projectId,
+        mission.goal,
+        mission.kind,
+        mission.status,
+        mission.discoveryMissionId,
+        mission.handoffSwarmTaskId,
+        mission.summary,
+        JSON.stringify(mission.evidence),
+        JSON.stringify(mission.contradictions),
+        mission.rubric ? JSON.stringify(mission.rubric) : null,
+        mission.savedToKb ? 1 : 0,
+        mission.savedBrainKey,
+        mission.createdAt,
+        mission.updatedAt
       );
+
+      this.stmtDeleteStepsByMission.run(mission.id);
       for (const step of mission.steps) {
-        insertStep.run(
+        this.stmtInsertStep.run(
           step.id,
           mission.id,
           step.orderIndex,
@@ -563,74 +630,39 @@ export class SqliteOneMindStore implements OneMindStore {
   listNeedsYou(projectId: string, status?: NeedsYouStatus | 'all'): NeedsYouItemRecord[] {
     const rows = (
       !status || status === 'all'
-        ? this.db
-            .prepare(
-              'SELECT * FROM one_mind_needs_you WHERE project_id = ? ORDER BY created_at ASC, rowid ASC'
-            )
-            .all(projectId)
-        : this.db
-            .prepare(
-              'SELECT * FROM one_mind_needs_you WHERE project_id = ? AND status = ? ORDER BY created_at ASC, rowid ASC'
-            )
-            .all(projectId, status)
+        ? this.stmtListNeedsYouAll.all(projectId)
+        : this.stmtListNeedsYouByStatus.all(projectId, status)
     ) as SqlRow[];
     return rows.map((r) => this.mapNeedsYou(r));
   }
 
   getNeedsYou(id: string): NeedsYouItemRecord | null {
-    const row = this.db.prepare('SELECT * FROM one_mind_needs_you WHERE id = ?').get(id) as
-      | SqlRow
-      | undefined;
+    const row = this.stmtGetNeedsYou.get(id) as SqlRow | undefined;
     return row ? this.mapNeedsYou(row) : null;
   }
 
   saveNeedsYou(item: NeedsYouItemRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO one_mind_needs_you (
-          id, project_id, kind, status, label, code, seat_id, mission_id,
-          step_id, task_id, approval_id, tool_name, tool_tier, tool_args,
-          safety_decision, tool_result, decision_note, created_at, resolved_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          kind = excluded.kind,
-          status = excluded.status,
-          label = excluded.label,
-          code = excluded.code,
-          seat_id = excluded.seat_id,
-          mission_id = excluded.mission_id,
-          step_id = excluded.step_id,
-          task_id = excluded.task_id,
-          approval_id = excluded.approval_id,
-          tool_name = excluded.tool_name,
-          tool_tier = excluded.tool_tier,
-          tool_args = excluded.tool_args,
-          safety_decision = excluded.safety_decision,
-          tool_result = excluded.tool_result,
-          decision_note = excluded.decision_note,
-          resolved_at = excluded.resolved_at`
-      )
-      .run(
-        item.id,
-        item.projectId,
-        item.kind,
-        item.status,
-        item.label,
-        item.code ?? null,
-        item.seatId ?? null,
-        item.missionId ?? null,
-        item.stepId ?? null,
-        item.taskId ?? null,
-        item.approvalId ?? null,
-        item.toolName ?? null,
-        item.toolTier ?? null,
-        item.toolArgs ? JSON.stringify(item.toolArgs) : null,
-        item.safetyDecision ? JSON.stringify(item.safetyDecision) : null,
-        item.toolResult !== undefined ? JSON.stringify(item.toolResult) : null,
-        item.decisionNote ?? null,
-        item.createdAt,
-        item.resolvedAt
-      );
+    this.stmtSaveNeedsYou.run(
+      item.id,
+      item.projectId,
+      item.kind,
+      item.status,
+      item.label,
+      item.code ?? null,
+      item.seatId ?? null,
+      item.missionId ?? null,
+      item.stepId ?? null,
+      item.taskId ?? null,
+      item.approvalId ?? null,
+      item.toolName ?? null,
+      item.toolTier ?? null,
+      item.toolArgs ? JSON.stringify(item.toolArgs) : null,
+      item.safetyDecision ? JSON.stringify(item.safetyDecision) : null,
+      item.toolResult !== undefined ? JSON.stringify(item.toolResult) : null,
+      item.decisionNote ?? null,
+      item.createdAt,
+      item.resolvedAt
+    );
   }
 }
 

@@ -13,7 +13,7 @@ import path from 'node:path';
 import { WebSocket } from 'ws';
 import { LocalFsStore } from '@self-engine/storage';
 import type { DashboardEventMsg, OneMindSeat } from '@self-engine/protocol';
-import { GeminiDecisionsAdapter, HubServer, LocalBackend } from '../src/index.js';
+import { GeminiDecisionsAdapter, HubServer, LocalBackend, SqliteOneMindStore } from '../src/index.js';
 
 function createTempDir(prefix = 'se-onemind-test-'): string {
   return mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -1294,5 +1294,124 @@ describe('One Mind HubServer, JIT Router, Discovery, NeedsYou, ToolBridge & SQLi
       })
     });
     expect(routeAfterInvalid.status).toBe(200);
+  });
+
+  it('SqliteOneMindStore.listMissions handles JOIN edge cases and WAL reopen', () => {
+    const dir = createTempDir('se-onemind-store-');
+    const dbPath = path.join(dir, 'store.sqlite');
+    const backend1 = new LocalBackend(dbPath);
+    try {
+      const store1 = new SqliteOneMindStore(backend1.getDatabase());
+
+      // Empty project
+      expect(store1.listMissions('proj-empty')).toEqual([]);
+
+      const ts = '2026-01-01T00:00:00.000Z';
+      const mkStep = (id: string, missionId: string, orderIndex: number, label: string) => ({
+        id,
+        missionId,
+        orderIndex,
+        label,
+        requiredCapability: 'Deep Research',
+        role: 'Researcher',
+        seatId: null,
+        seatName: null,
+        pinnedSeatId: null,
+        autoRouted: true,
+        routingConfidence: null,
+        routingLatencyMs: null,
+        routingSource: null,
+        status: 'pending' as const,
+        progress: 0,
+        streamedResult: '',
+        outputChunks: [],
+        startedAt: null,
+        completedAt: null
+      });
+
+      // Mission with 0 steps
+      store1.saveMission({
+        id: 'm-zero',
+        projectId: 'proj-a',
+        goal: 'No steps mission',
+        kind: 'general',
+        status: 'queued',
+        discoveryMissionId: null,
+        handoffSwarmTaskId: null,
+        summary: '',
+        evidence: [],
+        contradictions: [],
+        rubric: null,
+        savedToKb: false,
+        savedBrainKey: null,
+        createdAt: ts,
+        updatedAt: ts,
+        steps: []
+      });
+
+      // Mission with same createdAt (tests rowid DESC tie-breaker) and out-of-order steps
+      store1.saveMission({
+        id: 'm-ordered',
+        projectId: 'proj-a',
+        goal: 'Ordered steps mission',
+        kind: 'general',
+        status: 'queued',
+        discoveryMissionId: null,
+        handoffSwarmTaskId: null,
+        summary: '',
+        evidence: [],
+        contradictions: [],
+        rubric: null,
+        savedToKb: false,
+        savedBrainKey: null,
+        createdAt: ts,
+        updatedAt: ts,
+        steps: [
+          mkStep('s-2', 'm-ordered', 2, 'Step 2'),
+          mkStep('s-0', 'm-ordered', 0, 'Step 0'),
+          mkStep('s-1', 'm-ordered', 1, 'Step 1')
+        ]
+      });
+
+      // Mission in another project (tests multi-project isolation)
+      store1.saveMission({
+        id: 'm-other',
+        projectId: 'proj-b',
+        goal: 'Other project mission',
+        kind: 'general',
+        status: 'queued',
+        discoveryMissionId: null,
+        handoffSwarmTaskId: null,
+        summary: '',
+        evidence: [],
+        contradictions: [],
+        rubric: null,
+        savedToKb: false,
+        savedBrainKey: null,
+        createdAt: ts,
+        updatedAt: ts,
+        steps: [mkStep('s-other-0', 'm-other', 0, 'Other Step 0')]
+      });
+
+      backend1.close();
+
+      // Reopen disk-backed WAL database and verify cached prepared statements
+      const backend2 = new LocalBackend(dbPath);
+      try {
+        const store2 = new SqliteOneMindStore(backend2.getDatabase());
+        const projA = store2.listMissions('proj-a');
+        expect(projA.map((m) => m.id)).toEqual(['m-ordered', 'm-zero']);
+        expect(projA[0].steps.map((s) => s.orderIndex)).toEqual([0, 1, 2]);
+        expect(projA[1].steps).toEqual([]);
+
+        const projB = store2.listMissions('proj-b');
+        expect(projB.map((m) => m.id)).toEqual(['m-other']);
+        expect(projB[0].steps.map((s) => s.id)).toEqual(['s-other-0']);
+      } finally {
+        backend2.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
