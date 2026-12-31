@@ -14,7 +14,7 @@ import {
   type TaskStatus
 } from '@self-engine/protocol';
 import { z } from 'zod';
-import { HubClient, type WorkflowPackId } from './hub-client.js';
+import { HubApiError, HubClient, type WorkflowPackId } from './hub-client.js';
 import { runVerificationCommand } from './sandbox.js';
 import { ToolBridge, type ApprovalStatus } from './tool-bridge.js';
 import {
@@ -60,6 +60,7 @@ export interface SwarmToolContext {
   hub: HubClient;
   worktree: WorktreeManager;
   toolBridge?: ToolBridge;
+  preApprovedTools?: string[];
 }
 
 function sleep(ms: number): Promise<void> {
@@ -94,6 +95,7 @@ export function createSwarmHandlers(ctx: SwarmToolContext) {
   const { hub, worktree } = ctx;
   const toolBridge =
     ctx.toolBridge ?? new ToolBridge({ allowedRoots: [worktree.repoRoot] });
+  const preApprovedSet = new Set(ctx.preApprovedTools ?? []);
 
   async function inspectDeliverable(taskId: string): Promise<{
     task: TaskRecord;
@@ -464,6 +466,33 @@ export function createSwarmHandlers(ctx: SwarmToolContext) {
       args?: Record<string, unknown>;
       reason?: string;
     }) {
+      const tier = toolBridge.getToolTier(args.tool);
+      if (tier === 'read' || preApprovedSet.has(args.tool)) {
+        return toolBridge.invoke(args.tool, args.args ?? {}, args.reason);
+      }
+
+      if (typeof hub.invokeLocalTool === 'function') {
+        try {
+          const hubRes = await hub.invokeLocalTool(
+            args.tool,
+            args.args ?? {},
+            args.reason
+          );
+          return {
+            status: hubRes.status,
+            tool: hubRes.tool,
+            tier: hubRes.tier,
+            ...(hubRes.result !== undefined ? { result: hubRes.result } : {}),
+            ...(hubRes.approval !== undefined ? { approval: hubRes.approval } : {})
+          };
+        } catch (err) {
+          if (err instanceof HubApiError && err.status !== 404) {
+            throw err;
+          }
+          // Fall back to standalone local ToolBridge when Hub is unreachable or lacks One Mind routes
+        }
+      }
+
       return toolBridge.invoke(args.tool, args.args ?? {}, args.reason);
     },
 
@@ -474,17 +503,50 @@ export function createSwarmHandlers(ctx: SwarmToolContext) {
       note?: string;
     }) {
       if (args.action === 'list') {
-        const approvals = toolBridge.listApprovals(args.status);
-        return { count: approvals.length, approvals };
+        const localApprovals = toolBridge.listApprovals(args.status);
+        if (typeof hub.listToolApprovals === 'function') {
+          try {
+            const hubRes = await hub.listToolApprovals(args.status);
+            const seen = new Set(hubRes.approvals.map((a) => a.id));
+            const merged = [
+              ...hubRes.approvals,
+              ...localApprovals.filter((a) => !seen.has(a.id))
+            ];
+            return { count: merged.length, approvals: merged };
+          } catch (err) {
+            if (err instanceof HubApiError && err.status !== 404) {
+              throw err;
+            }
+          }
+        }
+        return { count: localApprovals.length, approvals: localApprovals };
       }
       if (!args.id) {
         throw new Error(`swarm_approve_tool action "${args.action}" requires an "id"`);
       }
-      if (args.action === 'approve') {
-        const approval = await toolBridge.approve(args.id);
+
+      const localApproval = toolBridge.listApprovals().find((a) => a.id === args.id);
+      if (localApproval) {
+        const approval =
+          args.action === 'approve'
+            ? await toolBridge.approve(args.id)
+            : toolBridge.reject(args.id, args.note);
         return { approval };
       }
-      const approval = toolBridge.reject(args.id, args.note);
+
+      if (typeof hub.resolveToolApproval === 'function') {
+        const res = await hub.resolveToolApproval(
+          args.id,
+          args.action === 'approve',
+          args.note
+        );
+        return { approval: res.approval };
+      }
+
+      const approval =
+        args.action === 'approve'
+          ? await toolBridge.approve(args.id)
+          : toolBridge.reject(args.id, args.note);
       return { approval };
     }
   };
@@ -507,7 +569,12 @@ export function createMcpServer(options: CreateMcpServerOptions = {}): McpServer
       preApprovedTools: options.preApprovedTools
     });
 
-  const handlers = createSwarmHandlers({ hub, worktree, toolBridge });
+  const handlers = createSwarmHandlers({
+    hub,
+    worktree,
+    toolBridge,
+    preApprovedTools: options.preApprovedTools
+  });
 
   const server = new McpServer({
     name: 'self-engine-mcp',

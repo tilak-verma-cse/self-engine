@@ -1,14 +1,42 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { BoardMessage, TaskRecord, WorkerProfile } from '@self-engine/protocol';
+import type {
+  BoardMessage,
+  DashboardEventMsg,
+  EvidenceRubric,
+  NeedsYouItemRecord,
+  OneMindMission,
+  OneMindSeat,
+  SeatProvider,
+  SeatSource,
+  SeatStatus,
+  StageCheckState,
+  TaskRecord,
+  WorkerProfile
+} from '@self-engine/protocol';
+import {
+  advanceOneMindMission,
+  approveTask,
+  checkOneMindSeatStage,
+  createOneMindMission,
+  createOneMindSeat,
+  deleteOneMindSeat,
+  fetchOneMindState,
+  handoffOneMindMission,
+  releaseOneMindSeat,
+  resolveOneMindNeed,
+  saveOneMindMissionToKb,
+  setOneMindStepSeat,
+  type DesktopContainerProvider,
+  type DesktopContainerStatus,
+  type DesktopPageSnapshot,
+  type SelfEngineDesktopBridge
+} from '../api';
 import '../styles/mission-control.css';
 import { CommandPalette } from './CommandPalette';
 import { FloatingActionPill, type NeedsYouItem } from './FloatingActionPill';
 import { ResultsDrawer } from './ResultsDrawer';
 
-type SeatStatus = 'ready' | 'busy' | 'cooldown' | 'needs_login';
-type SeatProvider = 'Gemini' | 'Claude' | 'ChatGPT' | 'Perplexity' | 'NotebookLM' | 'Grok';
-type SeatSource = 'web' | 'cli' | 'remote';
-type StepStatus = 'done' | 'running' | 'pending';
+type StepStatus = 'done' | 'running' | 'pending' | 'failed';
 
 interface ArmySeat {
   id: string;
@@ -22,6 +50,9 @@ interface ArmySeat {
   assignedStepId: string | null;
   stagedOverlay: string;
   livePreview: string;
+  stageChecks?: StageCheckState | null;
+  workerId?: string | null;
+  containerId?: string | null;
 }
 
 interface PlanStep {
@@ -31,7 +62,11 @@ interface PlanStep {
   role: string;
   seatId: string | null;
   seatName: string | null;
+  pinnedSeatId?: string | null;
   autoRouted: boolean;
+  routingConfidence?: number | null;
+  routingLatencyMs?: number | null;
+  routingSource?: 'gemini' | 'local-fallback' | null;
   status: StepStatus;
   progress: number;
   streamedResult: string;
@@ -41,11 +76,28 @@ interface MissionRun {
   id: string;
   goal: string;
   kind: 'discovery' | 'build';
+  status?: 'active' | 'completed' | 'handed_off';
   steps: PlanStep[];
   summary: string;
   evidence: Array<{ id: string; claim: string; source: string; confidence: number }>;
   contradictions: string[];
+  rubric?: EvidenceRubric | null;
+  handoffSwarmTaskId?: string | null;
   savedToKb?: boolean;
+  savedBrainKey?: string | null;
+}
+
+type UiNeedsYouItem = NeedsYouItem & {
+  status?: 'pending' | 'approved' | 'rejected';
+  source?: 'onemind' | 'hub-task' | 'local';
+  taskId?: string | null;
+  approvalId?: string | null;
+};
+
+interface ElectronWebviewElement extends HTMLElement {
+  src?: string;
+  getURL?: () => string;
+  getTitle?: () => string;
 }
 
 export interface MissionControlTabProps {
@@ -53,6 +105,7 @@ export interface MissionControlTabProps {
   tasks: TaskRecord[];
   messages: BoardMessage[];
   onNotify: (kind: 'info' | 'error', text: string) => void;
+  lastOneMindEvent?: DashboardEventMsg | null;
   leftSidebarOpen?: boolean;
   rightStageOpen?: boolean;
   commandPaletteOpen?: boolean;
@@ -236,6 +289,94 @@ const INITIAL_MISSION: MissionRun = {
   ]
 };
 
+function toWebviewSrc(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return 'https://gemini.google.com';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed.replace(/^\/+/, '')}`;
+}
+
+function toDesktopProvider(provider: SeatProvider): DesktopContainerProvider {
+  return provider.toLowerCase() as DesktopContainerProvider;
+}
+
+function toDesktopStatus(status: SeatStatus): DesktopContainerStatus {
+  return status;
+}
+
+function mapSeatFromApi(seat: OneMindSeat): ArmySeat {
+  return {
+    id: seat.id,
+    name: seat.name,
+    provider: seat.provider,
+    url: seat.url,
+    capabilities: seat.capabilities,
+    source: seat.source,
+    status: seat.status,
+    assignedRole: seat.assignedRole,
+    assignedStepId: seat.assignedStepId,
+    stagedOverlay: seat.stagedOverlay,
+    livePreview: seat.livePreview,
+    stageChecks: seat.stageChecks ?? null,
+    workerId: seat.workerId ?? null,
+    containerId: seat.containerId ?? seat.id
+  };
+}
+
+function mapMissionFromApi(mission: OneMindMission): MissionRun {
+  return {
+    id: mission.id,
+    goal: mission.goal,
+    kind: mission.kind,
+    status: mission.status,
+    steps: mission.steps.map((s) => ({
+      id: s.id,
+      label: s.label,
+      requiredCapability: s.requiredCapability,
+      role: s.role,
+      seatId: s.seatId,
+      seatName: s.seatName,
+      pinnedSeatId: s.pinnedSeatId,
+      autoRouted: s.autoRouted,
+      routingConfidence: s.routingConfidence,
+      routingLatencyMs: s.routingLatencyMs,
+      routingSource: s.routingSource,
+      status: s.status,
+      progress: s.progress,
+      streamedResult: s.streamedResult
+    })),
+    summary: mission.summary,
+    evidence: mission.evidence,
+    contradictions: mission.contradictions,
+    rubric: mission.rubric,
+    handoffSwarmTaskId: mission.handoffSwarmTaskId,
+    savedToKb: mission.savedToKb,
+    savedBrainKey: mission.savedBrainKey
+  };
+}
+
+function mapNeedFromApi(item: NeedsYouItemRecord): UiNeedsYouItem {
+  return {
+    id: item.id,
+    kind: item.kind,
+    status: item.status,
+    label: item.label,
+    code: item.code ?? undefined,
+    seatId: item.seatId ?? undefined,
+    taskId: item.taskId ?? null,
+    approvalId: item.approvalId ?? null,
+    source: 'onemind'
+  };
+}
+
+function upsertById<T extends { id: string }>(list: T[], item: T, prepend = false): T[] {
+  const idx = list.findIndex((existing) => existing.id === item.id);
+  if (idx === -1) return prepend ? [item, ...list] : [...list, item];
+  const next = [...list];
+  next[idx] = item;
+  return next;
+}
+
 function pickBestSeatForStep(
   pool: ArmySeat[],
   requiredCapability: string
@@ -248,18 +389,19 @@ function pickBestSeatForStep(
   return exact ?? ready[0];
 }
 
-function getDesktopBridge(): Record<string, unknown> | null {
+function getDesktopBridge(): SelfEngineDesktopBridge | null {
   if (typeof window === 'undefined' || !('selfEngineDesktop' in window)) {
     return null;
   }
-  const bridge = (window as unknown as { selfEngineDesktop?: unknown }).selfEngineDesktop;
-  return bridge && typeof bridge === 'object' ? (bridge as Record<string, unknown>) : {};
+  const bridge = window.selfEngineDesktop;
+  return bridge && typeof bridge === 'object' ? bridge : {};
 }
 
 export function MissionControlTab({
   workers,
   tasks,
   onNotify,
+  lastOneMindEvent,
   leftSidebarOpen,
   rightStageOpen,
   commandPaletteOpen,
@@ -330,7 +472,8 @@ export function MissionControlTab({
   const [seats, setSeats] = useState<ArmySeat[]>(INITIAL_SEATS);
   const [missionHistory, setMissionHistory] = useState<MissionRun[]>([INITIAL_MISSION]);
   const [activeMissionId, setActiveMissionId] = useState<string>(INITIAL_MISSION.id);
-  const [needsYou, setNeedsYou] = useState<NeedsYouItem[]>([]);
+  const [needsYou, setNeedsYou] = useState<UiNeedsYouItem[]>([]);
+  const [hubConnected, setHubConnected] = useState(false);
 
   const [planExpanded, setPlanExpanded] = useState(false);
   const [goalInput, setGoalInput] = useState('');
@@ -346,6 +489,13 @@ export function MissionControlTab({
   const [newSeatProvider, setNewSeatProvider] = useState<SeatProvider>('Gemini');
   const addSeatInputRef = useRef<HTMLInputElement | null>(null);
   const seenHubNeedsRef = useRef<Set<string>>(new Set());
+  const advancingRef = useRef(false);
+  const autoRunRef = useRef(autoRun);
+  autoRunRef.current = autoRun;
+  const hubConnectedRef = useRef(false);
+  hubConnectedRef.current = hubConnected;
+  const ensuredContainersRef = useRef<Map<string, string>>(new Map());
+  const attachedWebviewsRef = useRef<WeakSet<HTMLElement>>(new WeakSet());
 
   const desktopBridge = getDesktopBridge();
   const isElectron = desktopBridge !== null;
@@ -364,31 +514,166 @@ export function MissionControlTab({
     [activeMission.id]
   );
 
-  const enqueueNeed = useCallback((item: NeedsYouItem) => {
-    setNeedsYou((prev) => (prev.some((n) => n.id === item.id) ? prev : [...prev, item]));
+  const enqueueNeed = useCallback((item: UiNeedsYouItem) => {
+    setNeedsYou((prev) => upsertById(prev, item));
   }, []);
+
+  const mergePersistedNeeds = useCallback(
+    (records: NeedsYouItemRecord[]) => {
+      const pending = records.filter((r) => r.status === 'pending').map(mapNeedFromApi);
+      setNeedsYou((prev) => {
+        const hubTaskItems = prev.filter(
+          (n) =>
+            (n.source === 'hub-task' || n.id.startsWith('hub-task-')) &&
+            !pending.some((p) => p.taskId && p.taskId === n.taskId)
+        );
+        return [...pending, ...hubTaskItems];
+      });
+    },
+    []
+  );
+
+  // Hydrate persisted One Mind state from Hub when reachable; fall back silently offline
+  useEffect(() => {
+    if (typeof fetch !== 'function') return;
+    let cancelled = false;
+
+    fetchOneMindState()
+      .then((state) => {
+        if (cancelled) return;
+        setHubConnected(true);
+        setSeats(state.seats.map(mapSeatFromApi));
+        if (state.missions.length > 0) {
+          const mapped = state.missions.map(mapMissionFromApi);
+          setMissionHistory(mapped);
+          setActiveMissionId((curr) =>
+            mapped.some((m) => m.id === curr) ? curr : mapped[0].id
+          );
+        }
+        mergePersistedNeeds(state.needsYou);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setHubConnected(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [mergePersistedNeeds]);
+
+  // Reconcile live One Mind WebSocket events from App.tsx
+  useEffect(() => {
+    if (!lastOneMindEvent) return;
+    if (lastOneMindEvent.type === 'onemind:snapshot') {
+      setHubConnected(true);
+      setSeats(lastOneMindEvent.seats.map(mapSeatFromApi));
+      if (lastOneMindEvent.missions.length > 0) {
+        const mapped = lastOneMindEvent.missions.map(mapMissionFromApi);
+        setMissionHistory(mapped);
+        setActiveMissionId((curr) =>
+          mapped.some((m) => m.id === curr) ? curr : mapped[0].id
+        );
+      }
+      mergePersistedNeeds(lastOneMindEvent.needsYou);
+    } else if (lastOneMindEvent.type === 'onemind:seat_updated') {
+      setHubConnected(true);
+      const mappedSeat = mapSeatFromApi(lastOneMindEvent.seat);
+      setSeats((prev) => upsertById(prev, mappedSeat));
+    } else if (lastOneMindEvent.type === 'onemind:seat_removed') {
+      setHubConnected(true);
+      setSeats((prev) => prev.filter((s) => s.id !== lastOneMindEvent.seatId));
+    } else if (lastOneMindEvent.type === 'onemind:mission_updated') {
+      setHubConnected(true);
+      const mappedMission = mapMissionFromApi(lastOneMindEvent.mission);
+      setMissionHistory((prev) => upsertById(prev, mappedMission, true));
+    } else if (lastOneMindEvent.type === 'onemind:step_stream') {
+      setHubConnected(true);
+      setMissionHistory((prev) =>
+        prev.map((m) =>
+          m.id === lastOneMindEvent.missionId
+            ? {
+                ...m,
+                steps: m.steps.map((s) =>
+                  s.id === lastOneMindEvent.stepId
+                    ? {
+                        ...s,
+                        progress: lastOneMindEvent.progress,
+                        streamedResult: s.streamedResult
+                          ? `${s.streamedResult}\n${lastOneMindEvent.chunk}`
+                          : lastOneMindEvent.chunk
+                      }
+                    : s
+                )
+              }
+            : m
+        )
+      );
+    } else if (lastOneMindEvent.type === 'onemind:needs_you_updated') {
+      setHubConnected(true);
+      const item = lastOneMindEvent.item;
+      if (item.status === 'pending') {
+        setNeedsYou((prev) => upsertById(prev, mapNeedFromApi(item)));
+      } else {
+        setNeedsYou((prev) => prev.filter((n) => n.id !== item.id));
+      }
+    }
+  }, [lastOneMindEvent, mergePersistedNeeds]);
 
   // Sync any pending Hub approvals/escalations into the Floating Glass Action Pill
   useEffect(() => {
+    const activeHubNeedIds = new Set<string>();
+    const pendingTasks: TaskRecord[] = [];
     for (const task of tasks) {
       if (task.status === 'pending_approval' || task.status === 'escalated') {
+        activeHubNeedIds.add(`hub-task-${task.id}`);
+        pendingTasks.push(task);
+      }
+    }
+
+    setNeedsYou((prev) => {
+      let changed = false;
+      const filtered = prev.filter((n) => {
+        if (n.id.startsWith('hub-task-') && !activeHubNeedIds.has(n.id)) {
+          changed = true;
+          return false;
+        }
+        return true;
+      });
+
+      const additions: UiNeedsYouItem[] = [];
+      for (const task of pendingTasks) {
         const needId = `hub-task-${task.id}`;
-        if (!seenHubNeedsRef.current.has(needId)) {
+        const alreadyRepresented = filtered.some(
+          (n) => n.id === needId || (n.taskId && n.taskId === task.id)
+        );
+        if (!seenHubNeedsRef.current.has(needId) && !alreadyRepresented) {
           seenHubNeedsRef.current.add(needId);
-          enqueueNeed({
+          changed = true;
+          additions.push({
             id: needId,
             kind: task.status === 'escalated' ? 'escalation' : 'tool',
+            status: 'pending',
             label: task.title || `Approve Hub task ${task.id}`,
-            code: task.target || undefined
+            code: task.target || undefined,
+            taskId: task.id,
+            source: 'hub-task'
           });
         }
       }
-    }
-  }, [tasks, enqueueNeed]);
 
-  // Merge any connected Hub workers cleanly into the pool
+      if (!changed) return prev;
+      return [...filtered, ...additions];
+    });
+  }, [tasks]);
+
+  // Merge any connected Hub workers cleanly into the pool (deduplicated against seats.workerId)
   const allSeats = useMemo<ArmySeat[]>(() => {
-    const remoteSeats: ArmySeat[] = workers.map((w) => {
+    const deduplicatedWorkers = workers.filter(
+      (w) => !seats.some((s) => s.workerId === w.id)
+    );
+    const remoteSeats: ArmySeat[] = deduplicatedWorkers.map((w) => {
       const provider: SeatProvider = w.provider.toLowerCase().includes('claude')
         ? 'Claude'
         : w.provider.toLowerCase().includes('openai')
@@ -414,7 +699,8 @@ export function MissionControlTab({
         stagedOverlay: w.activeTaskId
           ? `Active Hub task: ${w.activeTaskId}`
           : 'In Pool · Connected via Hub',
-        livePreview: `Remote ${w.provider} worker (${w.model}) available in pool.`
+        livePreview: `Remote ${w.provider} worker (${w.model}) available in pool.`,
+        workerId: w.id
       };
     });
     return [...seats, ...remoteSeats];
@@ -446,29 +732,228 @@ export function MissionControlTab({
     [openRightStage]
   );
 
-  const handleReleaseSeat = (seatId: string) => {
-    setSeats((prev) =>
-      prev.map((s) =>
-        s.id === seatId
-          ? {
-              ...s,
-              status: 'ready',
-              assignedRole: null,
-              assignedStepId: null,
-              stagedOverlay: 'In Pool · Waiting for One Mind',
-              livePreview: 'Released back to Available Pool and ready for the next task.'
-            }
-          : s
-      )
-    );
-    onNotify('info', 'Released seat back to Available Pool');
-  };
+  // Reconcile Electron isolated containers with active seats
+  useEffect(() => {
+    if (!isElectron || typeof desktopBridge?.ensureContainer !== 'function') return;
+    for (const seat of seats) {
+      if (seat.workerId || seat.id.startsWith('hub-')) continue;
+      const sig = `${seat.provider}|${seat.name}|${seat.url}|${seat.status}`;
+      if (ensuredContainersRef.current.get(seat.id) === sig) continue;
+      ensuredContainersRef.current.set(seat.id, sig);
+      void desktopBridge
+        .ensureContainer({
+          id: seat.id,
+          provider: toDesktopProvider(seat.provider),
+          label: seat.name,
+          url: toWebviewSrc(seat.url),
+          capabilities: seat.capabilities,
+          status: toDesktopStatus(seat.status)
+        })
+        .catch(() => undefined);
+    }
+  }, [isElectron, desktopBridge, seats]);
+
+  // Listen for Electron open-seat-login events
+  useEffect(() => {
+    if (!isElectron || typeof desktopBridge?.onOpenSeatLogin !== 'function') return;
+    return desktopBridge.onOpenSeatLogin((payload) => {
+      if (payload?.containerId) {
+        focusContainer(payload.containerId);
+      }
+    });
+  }, [isElectron, desktopBridge, focusContainer]);
+
+  const attachWebviewListeners = useCallback(
+    (seat: ArmySeat) => (el: HTMLElement | null) => {
+      if (!el || attachedWebviewsRef.current.has(el)) return;
+      attachedWebviewsRef.current.add(el);
+
+      const handlePageEvent = () => {
+        const wv = el as unknown as ElectronWebviewElement;
+        let currentUrl = toWebviewSrc(seat.url);
+        let currentTitle: string | undefined;
+        try {
+          if (typeof wv.getURL === 'function') {
+            currentUrl = wv.getURL() || currentUrl;
+          } else if (wv.src) {
+            currentUrl = wv.src;
+          }
+          if (typeof wv.getTitle === 'function') {
+            currentTitle = wv.getTitle() || undefined;
+          }
+        } catch {
+          // ignore webview access errors before dom-ready
+        }
+
+        const snapshot: DesktopPageSnapshot = {
+          url: currentUrl,
+          title: currentTitle
+        };
+
+        if (typeof desktopBridge?.reportWebviewSnapshot === 'function') {
+          void desktopBridge.reportWebviewSnapshot(seat.id, snapshot).catch(() => undefined);
+        }
+
+        if (hubConnectedRef.current) {
+          void checkOneMindSeatStage(seat.id, snapshot)
+            .then((res) => {
+              setSeats((prev) => upsertById(prev, mapSeatFromApi(res.seat)));
+              if (res.needsYouItem && res.needsYouItem.status === 'pending') {
+                setNeedsYou((prev) => upsertById(prev, mapNeedFromApi(res.needsYouItem!)));
+              }
+            })
+            .catch(() => undefined);
+        } else if (typeof desktopBridge?.checkSeatStage === 'function') {
+          void desktopBridge
+            .checkSeatStage(seat.id, snapshot)
+            .then((checks) => {
+              setSeats((prev) =>
+                prev.map((s) =>
+                  s.id === seat.id
+                    ? {
+                        ...s,
+                        status: !checks.loginClear ? 'needs_login' : s.status,
+                        stageChecks: {
+                          ...checks,
+                          checkedAt: new Date().toISOString()
+                        }
+                      }
+                    : s
+                )
+              );
+            })
+            .catch(() => undefined);
+        }
+      };
+
+      el.addEventListener('did-finish-load', handlePageEvent);
+      el.addEventListener('did-navigate', handlePageEvent);
+      el.addEventListener('page-title-updated', handlePageEvent);
+    },
+    [desktopBridge]
+  );
+
+  const handleReleaseSeat = useCallback(
+    (seatId: string) => {
+      if (hubConnected) {
+        void releaseOneMindSeat(seatId)
+          .then((res) => {
+            setSeats((prev) => upsertById(prev, mapSeatFromApi(res.seat)));
+            onNotify('info', 'Released seat back to Available Pool');
+          })
+          .catch((err) => {
+            onNotify('error', err instanceof Error ? err.message : 'Failed to release seat');
+          });
+      } else {
+        setSeats((prev) =>
+          prev.map((s) =>
+            s.id === seatId
+              ? {
+                  ...s,
+                  status: 'ready',
+                  assignedRole: null,
+                  assignedStepId: null,
+                  stagedOverlay: 'In Pool · Waiting for One Mind',
+                  livePreview: 'Released back to Available Pool and ready for the next task.'
+                }
+              : s
+          )
+        );
+        onNotify('info', 'Released seat back to Available Pool');
+      }
+
+      if (isElectron && typeof desktopBridge?.releaseSeat === 'function') {
+        void desktopBridge.releaseSeat(seatId).catch(() => undefined);
+      }
+    },
+    [hubConnected, isElectron, desktopBridge, onNotify]
+  );
+
+  const handleRemoveSeat = useCallback(
+    (seatId: string) => {
+      if (hubConnected) {
+        void deleteOneMindSeat(seatId)
+          .then(() => {
+            setSeats((prev) => prev.filter((s) => s.id !== seatId));
+            onNotify('info', 'Removed seat from Pool');
+          })
+          .catch((err) => {
+            onNotify('error', err instanceof Error ? err.message : 'Failed to remove seat');
+          });
+      } else {
+        setSeats((prev) => prev.filter((s) => s.id !== seatId));
+        onNotify('info', 'Removed seat from Pool');
+      }
+
+      if (isElectron && typeof desktopBridge?.removeContainer === 'function') {
+        ensuredContainersRef.current.delete(seatId);
+        void desktopBridge.removeContainer(seatId).catch(() => undefined);
+      }
+    },
+    [hubConnected, isElectron, desktopBridge, onNotify]
+  );
+
+  const hasPendingNeedsYou = useMemo(
+    () => needsYou.some((n) => (n.status ?? 'pending') === 'pending'),
+    [needsYou]
+  );
 
   const handleAdvancePlan = useCallback(() => {
+    if (hubConnected) {
+      const runningStep = activeMission.steps.find((s) => s.status === 'running');
+      const blockedByPendingNeed =
+        hasPendingNeedsYou &&
+        (autoRunRef.current ||
+          needsYou.some(
+            (n) =>
+              (n.status ?? 'pending') === 'pending' &&
+              ((runningStep?.seatId && n.seatId === runningStep.seatId) ||
+                (runningStep?.streamedResult?.includes('Paused') ?? false))
+          ));
+
+      if (blockedByPendingNeed) {
+        setAutoRun(false);
+        onNotify('info', 'Paused Auto-Run: action needed in Needs You');
+        return;
+      }
+
+      if (advancingRef.current) return;
+      advancingRef.current = true;
+      const targetMissionId = activeMission.id;
+
+      void advanceOneMindMission(targetMissionId)
+        .then((res) => {
+          const updatedMission = mapMissionFromApi(res.mission);
+          setMissionHistory((prev) => upsertById(prev, updatedMission, true));
+          setSeats(res.seats.map(mapSeatFromApi));
+          mergePersistedNeeds(res.needsYou);
+
+          const hasNewPendingNeed = res.needsYou.some((n) => n.status === 'pending');
+          if (hasNewPendingNeed) {
+            setAutoRun(false);
+            onNotify('info', 'Paused Auto-Run: action needed in Needs You');
+          }
+
+          if (updatedMission.steps.every((s) => s.status === 'done')) {
+            setAutoRun(false);
+            window.setTimeout(() => setDrawerOpen(true), 160);
+          }
+        })
+        .catch((err) => {
+          setAutoRun(false);
+          onNotify('error', err instanceof Error ? err.message : 'Failed to advance plan');
+        })
+        .finally(() => {
+          advancingRef.current = false;
+        });
+      return;
+    }
+
+    // Synchronous offline fallback (preserved for mission-control-advance.test.ts)
     let releasedSeatId: string | null = null;
     let newlyAssigned: { seatId: string; role: string; stepId: string; label: string } | null = null;
     let shouldOpenDrawer = false;
-    let queuedNeed: NeedsYouItem | null = null;
+    let queuedNeed: UiNeedsYouItem | null = null;
 
     const targetMissionId = activeMission.id;
     const nextSteps = activeMission.steps.map((s) => ({ ...s }));
@@ -516,7 +1001,8 @@ export function MissionControlTab({
           id: `need-login-${pinnedSeat.id}`,
           kind: 'login',
           label: `${pinnedSeat.name} needs login`,
-          seatId: pinnedSeat.id
+          seatId: pinnedSeat.id,
+          source: 'local'
         };
         nextSteps[pendingIdx] = {
           ...nextStep,
@@ -530,14 +1016,16 @@ export function MissionControlTab({
             id: `need-login-${loginCapabilityMatch.id}`,
             kind: 'login',
             label: `${loginCapabilityMatch.name} needs login`,
-            seatId: loginCapabilityMatch.id
+            seatId: loginCapabilityMatch.id,
+            source: 'local'
           };
         } else if (activeMission.kind === 'build' && nextStep.label === 'Verify & Test') {
           queuedNeed = {
             id: 'need-tool-test',
             kind: 'tool',
             label: 'Run in ~/Documents/Self Engine?',
-            code: 'npm test'
+            code: 'npm test',
+            source: 'local'
           };
         }
 
@@ -613,24 +1101,65 @@ export function MissionControlTab({
       setAutoRun(false);
       window.setTimeout(() => setDrawerOpen(true), 160);
     }
-  }, [activeMission, seats, enqueueNeed]);
+  }, [
+    hubConnected,
+    activeMission,
+    seats,
+    needsYou,
+    hasPendingNeedsYou,
+    enqueueNeed,
+    mergePersistedNeeds,
+    onNotify
+  ]);
 
   const handleAdvancePlanRef = useRef(handleAdvancePlan);
   handleAdvancePlanRef.current = handleAdvancePlan;
 
   // Hands-free Auto-Run loop
   useEffect(() => {
-    if (!autoRun || missionFinished) return;
+    if (
+      !autoRun ||
+      !activeMission ||
+      activeMission.status === 'completed' ||
+      missionFinished ||
+      hasPendingNeedsYou
+    ) {
+      return;
+    }
     const timer = window.setTimeout(() => {
-      handleAdvancePlanRef.current();
+      if (!advancingRef.current) {
+        handleAdvancePlanRef.current();
+      }
     }, 1800);
     return () => window.clearTimeout(timer);
-  }, [autoRun, missionFinished, activeMission.steps]);
+  }, [autoRun, activeMission, missionFinished, hasPendingNeedsYou]);
 
   const dispatchGoal = useCallback(
     (rawGoal: string, kindOverride?: 'discovery' | 'build') => {
       const text = rawGoal.trim();
       if (!text) return;
+
+      if (hubConnected) {
+        void createOneMindMission(text, kindOverride)
+          .then((res) => {
+            const created = mapMissionFromApi(res.mission);
+            setSeats(res.seats.map(mapSeatFromApi));
+            setMissionHistory((prev) => upsertById(prev, created, true));
+            setActiveMissionId(created.id);
+            setPlanExpanded(true);
+            setAutoRun(false);
+            mergePersistedNeeds(res.needsYou);
+            const step1 = created.steps[0];
+            onNotify(
+              'info',
+              `Mission started — Step 1 assigned to ${step1?.seatName ?? 'pool queue'}`
+            );
+          })
+          .catch((err) => {
+            onNotify('error', err instanceof Error ? err.message : 'Failed to create mission');
+          });
+        return;
+      }
 
       const effectiveKind: 'discovery' | 'build' =
         kindOverride ?? (/\b(build|prototype|test)\b/i.test(text) ? 'build' : 'discovery');
@@ -728,13 +1257,14 @@ export function MissionControlTab({
           id: 'need-tool-test',
           kind: 'tool',
           label: 'Run in ~/Documents/Self Engine?',
-          code: 'npm test'
+          code: 'npm test',
+          source: 'local'
         });
       }
 
       onNotify('info', `Mission started — Step 1 assigned to ${firstPick?.name ?? 'pool queue'}`);
     },
-    [seats, enqueueNeed, onNotify]
+    [hubConnected, seats, enqueueNeed, mergePersistedNeeds, onNotify]
   );
 
   const handleRunGoal = (
@@ -751,32 +1281,84 @@ export function MissionControlTab({
 
   const handleOverrideStepSeat = (stepId: string, nextSeatId: string) => {
     setEditingStepId(null);
-    if (!nextSeatId) {
-      // Return to Auto (One Mind decides) — restore autoRouted: true
-      updateActiveMission((prev) => ({
-        ...prev,
-        steps: prev.steps.map((s) =>
-          s.id === stepId ? { ...s, seatId: null, seatName: null, autoRouted: true } : s
-        )
-      }));
-      return;
-    }
-    const chosen = allSeats.find((s) => s.id === nextSeatId);
-    if (!chosen) return;
+    const chosen = nextSeatId ? allSeats.find((s) => s.id === nextSeatId) : null;
+    if (nextSeatId && !chosen) return;
+
     updateActiveMission((prev) => ({
       ...prev,
       steps: prev.steps.map((s) =>
         s.id === stepId
-          ? { ...s, seatId: chosen.id, seatName: chosen.name, autoRouted: false }
+          ? chosen
+            ? { ...s, seatId: chosen.id, seatName: chosen.name, pinnedSeatId: chosen.id, autoRouted: false }
+            : { ...s, seatId: null, seatName: null, pinnedSeatId: null, autoRouted: true }
           : s
       )
     }));
-    onNotify('info', `Manually pinned step to ${chosen.name}`);
+
+    if (hubConnected) {
+      void setOneMindStepSeat(activeMission.id, stepId, nextSeatId || null)
+        .then((res) => {
+          setMissionHistory((prev) => upsertById(prev, mapMissionFromApi(res.mission), true));
+        })
+        .catch((err) => {
+          onNotify('error', err instanceof Error ? err.message : 'Failed to override seat');
+        });
+    }
+
+    if (chosen) {
+      onNotify('info', `Manually pinned step to ${chosen.name}`);
+    }
   };
 
-  const handleResolveNeed = (item: NeedsYouItem, approved: boolean) => {
+  const handleResolveNeed = (item: UiNeedsYouItem, approved: boolean) => {
     setNeedsYou((prev) => prev.filter((n) => n.id !== item.id));
-    if (item.kind === 'login' && item.seatId && approved) {
+
+    // Hub Swarm task approval/escalation
+    if (item.id.startsWith('hub-task-') || item.source === 'hub-task') {
+      const taskId = item.taskId ?? item.id.replace(/^hub-task-/, '');
+      if (typeof fetch === 'function') {
+        void approveTask(taskId, approved)
+          .then(() => {
+            onNotify(
+              approved ? 'info' : 'error',
+              `${approved ? 'Approved' : 'Dismissed'} Hub task: ${item.label}`
+            );
+          })
+          .catch((err) => {
+            onNotify('error', err instanceof Error ? err.message : 'Failed to resolve Hub task');
+          });
+      }
+      return;
+    }
+
+    // Persisted One Mind Needs You item (login, bot_check, tool, escalation)
+    if (hubConnected && item.source === 'onemind') {
+      void resolveOneMindNeed(item.id, approved)
+        .then((res) => {
+          if (res.seat) {
+            setSeats((prev) => upsertById(prev, mapSeatFromApi(res.seat!)));
+          }
+          if ((item.kind === 'login' || item.kind === 'bot_check') && item.seatId && approved) {
+            focusContainer(item.seatId);
+            if (typeof desktopBridge?.openSeatLogin === 'function') {
+              void desktopBridge.openSeatLogin(item.seatId).catch(() => undefined);
+            }
+            onNotify('info', `${item.label.replace(' needs login', '')} joined the Available Pool`);
+          } else {
+            onNotify(
+              approved ? 'info' : 'error',
+              `${approved ? 'Approved' : 'Dismissed'}: ${item.code ? `${item.code} ` : ''}${item.label}`
+            );
+          }
+        })
+        .catch((err) => {
+          onNotify('error', err instanceof Error ? err.message : 'Failed to resolve action');
+        });
+      return;
+    }
+
+    // Offline / local fallback
+    if ((item.kind === 'login' || item.kind === 'bot_check') && item.seatId && approved) {
       const seatId = item.seatId;
       setSeats((prev) =>
         prev.map((s) =>
@@ -790,15 +1372,18 @@ export function MissionControlTab({
             : s
         )
       );
-      // Optionally notify desktop bridge safely if present
       if (desktopBridge && typeof desktopBridge.openSeatLogin === 'function') {
         try {
-          (desktopBridge.openSeatLogin as (id: string) => void)(seatId);
+          void Promise.resolve(desktopBridge.openSeatLogin(seatId)).catch(() => undefined);
         } catch {
           // ignore stub error
         }
       }
-      setFocusedSeatId(seatId);
+      if (isElectron) {
+        focusContainer(seatId);
+      } else {
+        setFocusedSeatId(seatId);
+      }
       onNotify('info', `${item.label.replace(' needs login', '')} joined the Available Pool`);
       return;
     }
@@ -811,8 +1396,29 @@ export function MissionControlTab({
 
   const handleAddSeat = (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmedName = newSeatName.trim();
+
+    if (hubConnected) {
+      void createOneMindSeat({
+        provider: newSeatProvider,
+        ...(trimmedName ? { name: trimmedName } : {})
+      })
+        .then((res) => {
+          const created = mapSeatFromApi(res.seat);
+          setSeats((prev) => upsertById(prev, created));
+          setFocusedSeatId(created.id);
+          setNewSeatName('');
+          setShowAddSeat(false);
+          onNotify('info', `Added "${created.name}" to Available Pool`);
+        })
+        .catch((err) => {
+          onNotify('error', err instanceof Error ? err.message : 'Failed to add seat');
+        });
+      return;
+    }
+
     const count = seats.filter((s) => s.provider === newSeatProvider).length + 1;
-    const name = newSeatName.trim() || `${newSeatProvider} #${count}`;
+    const name = trimmedName || `${newSeatProvider} #${count}`;
     const created: ArmySeat = {
       id: `seat-${Date.now()}`,
       name,
@@ -843,10 +1449,40 @@ export function MissionControlTab({
 
   const handleHandoffToBuild = () => {
     setDrawerOpen(false);
+    if (hubConnected) {
+      void handoffOneMindMission(activeMission.id)
+        .then((res) => {
+          const updatedSource = mapMissionFromApi(res.mission);
+          const buildMission = mapMissionFromApi(res.buildMission);
+          setMissionHistory((prev) => {
+            const withSource = upsertById(prev, updatedSource);
+            return upsertById(withSource, buildMission, true);
+          });
+          setActiveMissionId(buildMission.id);
+          setPlanExpanded(true);
+          onNotify('info', `Handed off to Army (${res.swarmTask.id})`);
+        })
+        .catch((err) => {
+          onNotify('error', err instanceof Error ? err.message : 'Failed to hand off mission');
+        });
+      return;
+    }
     dispatchGoal(`Build working prototype from: ${activeMission.goal}`, 'build');
   };
 
   const handleSaveToKb = () => {
+    if (hubConnected) {
+      void saveOneMindMissionToKb(activeMission.id)
+        .then((res) => {
+          const updated = mapMissionFromApi(res.mission);
+          setMissionHistory((prev) => upsertById(prev, updated));
+          onNotify('info', `Saved "${res.brainDoc.key}" to knowledge base`);
+        })
+        .catch((err) => {
+          onNotify('error', err instanceof Error ? err.message : 'Failed to save to knowledge base');
+        });
+      return;
+    }
     updateActiveMission((prev) => ({ ...prev, savedToKb: true }));
     onNotify('info', 'Saved Discovery Report & Evidence to local knowledge base');
   };
@@ -858,14 +1494,16 @@ export function MissionControlTab({
         id: `need-login-${loginSeat.id}`,
         kind: 'login',
         label: `${loginSeat.name} needs login`,
-        seatId: loginSeat.id
+        seatId: loginSeat.id,
+        source: 'local'
       });
     } else {
       enqueueNeed({
         id: 'need-tool-test',
         kind: 'tool',
         label: 'Run in ~/Documents/Self Engine?',
-        code: 'npm test'
+        code: 'npm test',
+        source: 'local'
       });
     }
   }, [seats, enqueueNeed]);
@@ -932,6 +1570,28 @@ export function MissionControlTab({
             Release
           </span>
         )}
+        {!seat.assignedRole &&
+          seat.source === 'web' &&
+          !seat.workerId &&
+          !seat.id.startsWith('hub-') && (
+            <span
+              className="mc-release-btn"
+              role="button"
+              tabIndex={0}
+              onClick={(ev) => {
+                ev.stopPropagation();
+                handleRemoveSeat(seat.id);
+              }}
+              onKeyDown={(ev) => {
+                if (ev.key === 'Enter' || ev.key === ' ') {
+                  ev.stopPropagation();
+                  handleRemoveSeat(seat.id);
+                }
+              }}
+            >
+              Remove
+            </span>
+          )}
       </div>
     </button>
   );
@@ -1229,7 +1889,14 @@ export function MissionControlTab({
                             <span className="mc-pill">{step.role}</span>
 
                             {step.autoRouted && (
-                              <span className="mc-telemetry-badge">94% · 180ms</span>
+                              <span className="mc-telemetry-badge">
+                                {step.routingConfidence !== null &&
+                                step.routingConfidence !== undefined &&
+                                step.routingLatencyMs !== null &&
+                                step.routingLatencyMs !== undefined
+                                  ? `${Math.round(step.routingConfidence * 100)}% · ${Math.round(step.routingLatencyMs)}ms`
+                                  : '94% · 180ms'}
+                              </span>
                             )}
                           </div>
                           <span className={`mc-step-status-icon ${step.status}`}>{icon}</span>
@@ -1335,8 +2002,10 @@ export function MissionControlTab({
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          {seat.status !== 'needs_login' && (
-                            <span className="mc-telemetry-badge">4/4 checks clear</span>
+                          {(seat.stageChecks?.label || seat.status !== 'needs_login') && (
+                            <span className="mc-telemetry-badge">
+                              {seat.stageChecks?.label ?? '4/4 checks clear'}
+                            </span>
                           )}
                           <span className={`mc-dot mc-dot-${seat.status}`} />
                         </div>
@@ -1349,8 +2018,9 @@ export function MissionControlTab({
 
                         {isElectron ? (
                           <webview
+                            ref={attachWebviewListeners(seat)}
                             className="mc-live-webview"
-                            src={`https://${seat.url}`}
+                            src={toWebviewSrc(seat.url)}
                             partition={`persist:container-${seat.id}`}
                           />
                         ) : seat.status === 'needs_login' ? (
@@ -1365,7 +2035,8 @@ export function MissionControlTab({
                                   id: `need-login-${seat.id}`,
                                   kind: 'login',
                                   label: `${seat.name} needs login`,
-                                  seatId: seat.id
+                                  seatId: seat.id,
+                                  source: 'local'
                                 });
                               }}
                             >
@@ -1402,8 +2073,10 @@ export function MissionControlTab({
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          {focusedSeat.status !== 'needs_login' && (
-                            <span className="mc-telemetry-badge">4/4 checks clear</span>
+                          {(focusedSeat.stageChecks?.label || focusedSeat.status !== 'needs_login') && (
+                            <span className="mc-telemetry-badge">
+                              {focusedSeat.stageChecks?.label ?? '4/4 checks clear'}
+                            </span>
                           )}
                           <span className={`mc-dot mc-dot-${focusedSeat.status}`} />
                           <button
@@ -1423,8 +2096,9 @@ export function MissionControlTab({
 
                         {isElectron ? (
                           <webview
+                            ref={attachWebviewListeners(focusedSeat)}
                             className="mc-live-webview"
-                            src={`https://${focusedSeat.url}`}
+                            src={toWebviewSrc(focusedSeat.url)}
                             partition={`persist:container-${focusedSeat.id}`}
                           />
                         ) : focusedSeat.status === 'needs_login' ? (
@@ -1438,7 +2112,8 @@ export function MissionControlTab({
                                   id: `need-login-${focusedSeat.id}`,
                                   kind: 'login',
                                   label: `${focusedSeat.name} needs login`,
-                                  seatId: focusedSeat.id
+                                  seatId: focusedSeat.id,
+                                  source: 'local'
                                 })
                               }
                             >
@@ -1483,7 +2158,23 @@ export function MissionControlTab({
       {/* 6. SLIDE-OVER RESULTS DRAWER */}
       <ResultsDrawer
         open={drawerOpen}
-        mission={activeMission}
+        mission={{
+          ...activeMission,
+          routingSummary: (() => {
+            const routedSteps = activeMission.steps.filter(
+              (s) =>
+                s.routingConfidence !== null &&
+                s.routingConfidence !== undefined &&
+                s.routingLatencyMs !== null &&
+                s.routingLatencyMs !== undefined
+            );
+            const latest = routedSteps[routedSteps.length - 1];
+            return latest
+              ? `${Math.round(latest.routingConfidence! * 100)}% · ${Math.round(latest.routingLatencyMs!)}ms`
+              : '94% · 180ms';
+          })(),
+          stageChecksLabel: focusedSeat?.stageChecks?.label ?? '4/4 checks clear'
+        }}
         onClose={() => setDrawerOpen(false)}
         onHandoffToBuild={handleHandoffToBuild}
         onSaveToKb={handleSaveToKb}

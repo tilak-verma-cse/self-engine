@@ -1,4 +1,9 @@
 import { z } from 'zod';
+import {
+  NeedsYouItemRecordSchema,
+  OneMindMissionSchema,
+  OneMindSeatSchema
+} from './one-mind.js';
 
 export const GovernanceModeSchema = z.enum(['autonomous', 'supervised', 'gatekeeper']);
 export type GovernanceMode = z.infer<typeof GovernanceModeSchema>;
@@ -277,6 +282,23 @@ export const DashboardEventMsgSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('task:updated'), task: TaskRecordSchema }),
   z.object({ type: z.literal('board:message'), message: BoardMessageSchema }),
   z.object({ type: z.literal('brain:updated'), doc: BrainDocSchema }),
-  z.object({ type: z.literal('project:updated'), project: ProjectConfigSchema })
+  z.object({ type: z.literal('project:updated'), project: ProjectConfigSchema }),
+  z.object({
+    type: z.literal('onemind:snapshot'),
+    seats: z.array(OneMindSeatSchema),
+    missions: z.array(OneMindMissionSchema),
+    needsYou: z.array(NeedsYouItemRecordSchema)
+  }),
+  z.object({ type: z.literal('onemind:seat_updated'), seat: OneMindSeatSchema }),
+  z.object({ type: z.literal('onemind:seat_removed'), seatId: z.string() }),
+  z.object({ type: z.literal('onemind:mission_updated'), mission: OneMindMissionSchema }),
+  z.object({
+    type: z.literal('onemind:step_stream'),
+    missionId: z.string(),
+    stepId: z.string(),
+    chunk: z.string(),
+    progress: z.number()
+  }),
+  z.object({ type: z.literal('onemind:needs_you_updated'), item: NeedsYouItemRecordSchema })
 ]);
 export type DashboardEventMsg = z.infer<typeof DashboardEventMsgSchema>;

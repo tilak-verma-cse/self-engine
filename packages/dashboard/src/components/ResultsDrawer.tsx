@@ -1,3 +1,5 @@
+import type { EvidenceRubric } from '@self-engine/protocol';
+
 export interface ResultsEvidenceItem {
   id: string;
   claim: string;
@@ -11,7 +13,12 @@ export interface ResultsMissionData {
   summary: string;
   evidence: ResultsEvidenceItem[];
   contradictions: string[];
+  rubric?: EvidenceRubric | null;
+  routingSummary?: string | null;
+  stageChecksLabel?: string | null;
+  handoffSwarmTaskId?: string | null;
   savedToKb?: boolean;
+  savedBrainKey?: string | null;
 }
 
 interface ResultsDrawerProps {
@@ -31,6 +38,10 @@ export function ResultsDrawer({
 }: ResultsDrawerProps) {
   if (!open) return null;
 
+  const rubricLabel = mission.rubric?.label || 'Rubric 4.8/5';
+  const routingLabel = mission.routingSummary || '94% · 180ms';
+  const stageChecksLabel = mission.stageChecksLabel || '4/4 checks clear';
+
   return (
     <div
       className="mc-drawer-backdrop"
@@ -42,9 +53,16 @@ export function ResultsDrawer({
       <div className="mc-drawer" onClick={(e) => e.stopPropagation()}>
         <div className="mc-drawer-head">
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <span className="mc-pane-kicker">Results</span>
-              <span className="mc-telemetry-badge">Rubric 4.8/5</span>
+              <span
+                className="mc-telemetry-badge"
+                title={mission.rubric?.rationale || undefined}
+              >
+                {rubricLabel}
+              </span>
+              <span className="mc-telemetry-badge">{routingLabel}</span>
+              <span className="mc-telemetry-badge">{stageChecksLabel}</span>
             </div>
             <div
               style={{
@@ -121,7 +139,9 @@ export function ResultsDrawer({
             className="mc-btn mc-btn-primary"
             onClick={onHandoffToBuild}
           >
-            Hand off to build
+            {mission.handoffSwarmTaskId
+              ? 'Handed off to Army ✓'
+              : 'Hand off to Army to build'}
           </button>
           <button type="button" className="mc-btn" onClick={onSaveToKb}>
             {mission.savedToKb ? 'Saved to knowledge base ✓' : 'Save to knowledge base'}

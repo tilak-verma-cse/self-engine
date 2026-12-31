@@ -340,4 +340,155 @@ describe('@self-engine/mcp-server E2E & Sandbox', () => {
     expect(existsSync(mergedFilePath)).toBe(true);
     expect(readFileSync(mergedFilePath, 'utf8')).toContain(`Generated for task ${subtaskId}`);
   }, 30_000);
+
+  it('syncs swarm_local_tool approvals between MCP and Hub /api/tools/approvals and /api/onemind/needs-you and executes exactly once', async () => {
+    const repoDir = await initTempGitRepo('self-engine-mcp-sync-');
+    tempDirs.push(repoDir);
+
+    const dataDir = mkdtempSync(path.join(os.tmpdir(), 'self-engine-mcp-sync-data-'));
+    tempDirs.push(dataDir);
+
+    const backend = new LocalBackend(path.join(dataDir, 'self-engine.sqlite'));
+    const blobStore = new LocalFsStore(dataDir);
+    const coordinatorToken = 'mcp-sync-token';
+
+    const hub = new HubServer({
+      backend,
+      blobStore,
+      port: 0,
+      host: '127.0.0.1',
+      repoRoot: repoDir,
+      coordinatorToken,
+      dispatchIntervalMs: 100,
+      reapIntervalMs: 5000
+    });
+    const { url: hubUrl } = await hub.start();
+    cleanups.push(async () => {
+      await hub.stop();
+      backend.close();
+    });
+
+    const mcpServer = createMcpServer({
+      hubUrl,
+      coordinatorToken,
+      repoRoot: repoDir
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await mcpServer.connect(serverTransport);
+
+    const client = new Client({ name: 'mcp-sync-client', version: '1.0.0' });
+    await client.connect(clientTransport);
+    cleanups.push(async () => {
+      await client.close();
+      await mcpServer.close();
+    });
+
+    const authHeaders = {
+      Authorization: `Bearer ${coordinatorToken}`,
+      'Content-Type': 'application/json'
+    };
+
+    // Case A: Invoke via swarm_local_tool -> Hub sees in /api/tools/approvals & /api/onemind/needs-you -> approve via swarm_approve_tool
+    const logA = path.join(repoDir, 'exec-a.log');
+    const invokeA = parseToolJson<{
+      status: string;
+      approval: { id: string; status: string };
+    }>(
+      await client.callTool({
+        name: 'swarm_local_tool',
+        arguments: {
+          tool: 'run_command',
+          args: {
+            command: 'node',
+            args: ['-e', `require('fs').appendFileSync(${JSON.stringify(logA)}, 'A\\n')`],
+            cwd: repoDir
+          },
+          reason: 'Verify single execution via MCP approve'
+        }
+      })
+    );
+    expect(invokeA.status).toBe('pending_approval');
+    expect(existsSync(logA)).toBe(false);
+
+    const hubApprovalsRes = await fetch(`${hubUrl}/api/tools/approvals?status=pending`, {
+      headers: authHeaders
+    });
+    expect(hubApprovalsRes.status).toBe(200);
+    const hubApprovals = (await hubApprovalsRes.json()) as {
+      approvals: Array<{ id: string }>;
+    };
+    expect(hubApprovals.approvals.some((a) => a.id === invokeA.approval.id)).toBe(true);
+
+    const hubNeedsRes = await fetch(`${hubUrl}/api/onemind/needs-you?status=pending`, {
+      headers: authHeaders
+    });
+    expect(hubNeedsRes.status).toBe(200);
+    const hubNeeds = (await hubNeedsRes.json()) as {
+      items: Array<{ id: string; approvalId: string | null }>;
+    };
+    const needA = hubNeeds.items.find((n) => n.approvalId === invokeA.approval.id);
+    expect(needA).toBeDefined();
+
+    // Approve via MCP swarm_approve_tool
+    const approveA = parseToolJson<{ approval: { id: string; status: string } }>(
+      await client.callTool({
+        name: 'swarm_approve_tool',
+        arguments: { action: 'approve', id: invokeA.approval.id, note: 'Approved via MCP' }
+      })
+    );
+    expect(approveA.approval.status).toBe('approved');
+    expect(readFileSync(logA, 'utf8')).toBe('A\n');
+
+    // Subsequent Hub NeedsYou resolve must reject re-execution (not execute twice)
+    const repeatResolveA = await fetch(`${hubUrl}/api/onemind/needs-you/${needA!.id}/resolve`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ approved: true })
+    });
+    expect(repeatResolveA.status).toBe(400);
+    expect(readFileSync(logA, 'utf8')).toBe('A\n');
+
+    // Case B: Invoke via swarm_local_tool -> approve via Hub /api/onemind/needs-you/:id/resolve -> executes once
+    const logB = path.join(repoDir, 'exec-b.log');
+    const invokeB = parseToolJson<{
+      status: string;
+      approval: { id: string };
+    }>(
+      await client.callTool({
+        name: 'swarm_local_tool',
+        arguments: {
+          tool: 'run_command',
+          args: {
+            command: 'node',
+            args: ['-e', `require('fs').appendFileSync(${JSON.stringify(logB)}, 'B\\n')`],
+            cwd: repoDir
+          },
+          reason: 'Verify single execution via Hub NeedsYou resolve'
+        }
+      })
+    );
+    expect(invokeB.status).toBe('pending_approval');
+
+    const hubNeedsB = (await (
+      await fetch(`${hubUrl}/api/onemind/needs-you?status=pending`, { headers: authHeaders })
+    ).json()) as { items: Array<{ id: string; approvalId: string | null }> };
+    const needB = hubNeedsB.items.find((n) => n.approvalId === invokeB.approval.id);
+    expect(needB).toBeDefined();
+
+    const resolveB = await fetch(`${hubUrl}/api/onemind/needs-you/${needB!.id}/resolve`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ approved: true })
+    });
+    expect(resolveB.status).toBe(200);
+    expect(readFileSync(logB, 'utf8')).toBe('B\n');
+
+    // Repeat approve via MCP must return error and NOT execute again
+    const repeatApproveB = await client.callTool({
+      name: 'swarm_approve_tool',
+      arguments: { action: 'approve', id: invokeB.approval.id }
+    });
+    expect(repeatApproveB.isError).toBe(true);
+    expect(readFileSync(logB, 'utf8')).toBe('B\n');
+  });
 });

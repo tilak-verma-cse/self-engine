@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { BoardMessage, TaskRecord, WorkerProfile } from '@self-engine/protocol';
+import type {
+  BoardMessage,
+  DashboardEventMsg,
+  TaskRecord,
+  WorkerProfile
+} from '@self-engine/protocol';
 import { connectDashboardWs, fetchState } from './api';
 import { MissionControlTab } from './components/MissionControlTab';
 import './styles/mission-control.css';
@@ -10,11 +15,20 @@ interface ToastMessage {
   text: string;
 }
 
+function upsertById<T extends { id: string }>(list: T[], item: T): T[] {
+  const idx = list.findIndex((existing) => existing.id === item.id);
+  if (idx === -1) return [...list, item];
+  const next = [...list];
+  next[idx] = item;
+  return next;
+}
+
 export function App() {
   const [workers, setWorkers] = useState<WorkerProfile[]>([]);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [messages, setMessages] = useState<BoardMessage[]>([]);
   const [hubStatus, setHubStatus] = useState<'local' | 'connected'>('local');
+  const [lastOneMindEvent, setLastOneMindEvent] = useState<DashboardEventMsg | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
   // Lifted calm first-try workspace state (collapsed by default)
@@ -45,12 +59,28 @@ export function App() {
       });
 
     const disconnect = connectDashboardWs({
-      onStatus: () => undefined,
+      onStatus: (wsStatus) => {
+        if (wsStatus === 'ws') {
+          setHubStatus('connected');
+        }
+      },
       onEvent: (ev) => {
         if (ev.type === 'snapshot') {
           setWorkers(ev.workers);
           setTasks(ev.tasks);
           setMessages(ev.messages.slice(-200));
+          setHubStatus('connected');
+        } else if (ev.type === 'worker:updated') {
+          setWorkers((prev) => upsertById(prev, ev.worker));
+          setHubStatus('connected');
+        } else if (ev.type === 'task:updated') {
+          setTasks((prev) => upsertById(prev, ev.task));
+          setHubStatus('connected');
+        } else if (ev.type === 'board:message') {
+          setMessages((prev) => upsertById(prev, ev.message).slice(-200));
+          setHubStatus('connected');
+        } else if (ev.type.startsWith('onemind:')) {
+          setLastOneMindEvent(ev);
           setHubStatus('connected');
         }
       }
@@ -132,6 +162,7 @@ export function App() {
           tasks={tasks}
           messages={messages}
           onNotify={notify}
+          lastOneMindEvent={lastOneMindEvent}
           leftSidebarOpen={leftSidebarOpen}
           rightStageOpen={rightStageOpen}
           commandPaletteOpen={commandPaletteOpen}

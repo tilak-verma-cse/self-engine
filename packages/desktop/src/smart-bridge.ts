@@ -110,6 +110,18 @@ export interface BridgeStatusSummary {
   actionReason?: UserActionReason;
 }
 
+export interface DesktopStageChecks {
+  loginClear: boolean;
+  captchaClear: boolean;
+  botCheckClear: boolean;
+  readyClear: boolean;
+  passedCount: number;
+  totalCount: 4;
+  label: string;
+  reason: UserActionReason | null;
+  message: string | null;
+}
+
 const CAPTCHA_PATTERNS = [
   /\brecaptcha\b/i,
   /\bhcaptcha\b/i,
@@ -235,6 +247,7 @@ export class SmartBridge {
   private readonly fetchImpl?: typeof fetch;
   private readonly now: () => number;
   private readonly tasks = new Map<string, BridgeTaskRecord>();
+  private readonly cachedSnapshots = new Map<string, PageSnapshot>();
 
   constructor(options: SmartBridgeOptions) {
     this.containerManager = options.containerManager;
@@ -372,6 +385,76 @@ export class SmartBridge {
 
   listTasks(): BridgeTaskRecord[] {
     return Array.from(this.tasks.values()).map((r) => ({ ...r }));
+  }
+
+  listPendingUserActions(): BridgeTaskRecord[] {
+    return Array.from(this.tasks.values())
+      .filter((r) => r.state === 'needs_user_action')
+      .map((r) => ({ ...r }));
+  }
+
+  setPageSnapshot(containerId: string, snapshot: PageSnapshot): void {
+    const copy = { ...snapshot };
+    this.cachedSnapshots.set(containerId, copy);
+    const maybeStateful = this.adapter as WebviewAdapter & {
+      setSnapshot?: (id: string, snap: PageSnapshot) => void;
+    };
+    if (typeof maybeStateful.setSnapshot === 'function') {
+      maybeStateful.setSnapshot(containerId, copy);
+    }
+  }
+
+  async evaluateStageChecks(containerId: string): Promise<DesktopStageChecks> {
+    const inspected = await this.adapter.inspectPage(containerId);
+    const hasInspectedContent = Boolean(
+      inspected.url || inspected.title || inspected.bodyText || inspected.htmlSnippet
+    );
+    const snapshot = hasInspectedContent
+      ? inspected
+      : (this.cachedSnapshots.get(containerId) ?? inspected);
+
+    const hasSnapshotContent = Boolean(
+      snapshot.url || snapshot.title || snapshot.bodyText || snapshot.htmlSnippet
+    );
+    const detection = detectUserActionRequired(snapshot);
+    const container = this.containerManager.getContainer(containerId);
+
+    const loginClear =
+      detection?.reason !== 'login_required' &&
+      (hasSnapshotContent || container?.status !== 'needs_login');
+    const captchaClear = detection?.reason !== 'captcha_detected';
+    const botCheckClear = detection?.reason !== 'bot_check_detected';
+    const readyClear =
+      loginClear &&
+      captchaClear &&
+      botCheckClear &&
+      container?.status !== 'cooldown' &&
+      container?.status !== 'error';
+
+    const passedCount = [loginClear, captchaClear, botCheckClear, readyClear].filter(Boolean).length;
+    const reason: UserActionReason | null =
+      detection?.reason ??
+      (!loginClear ? 'login_required' : !readyClear ? 'manual_review' : null);
+    const message: string | null =
+      detection?.message ??
+      (!loginClear
+        ? container?.lastError ??
+          'Sign-in required for this container. Automation paused — please log in directly in the container window, then click Resume.'
+        : !readyClear
+          ? container?.lastError ?? 'Container is currently unavailable.'
+          : null);
+
+    return {
+      loginClear,
+      captchaClear,
+      botCheckClear,
+      readyClear,
+      passedCount,
+      totalCount: 4,
+      label: `${passedCount}/4 checks clear`,
+      reason,
+      message,
+    };
   }
 
   getStatusSummary(): BridgeStatusSummary {

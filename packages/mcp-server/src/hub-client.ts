@@ -6,11 +6,16 @@ import type {
   Deliverable,
   Department,
   GovernanceMode,
+  NeedsYouItemRecord,
+  NeedsYouKind,
+  OneMindSeat,
   OutputKind,
   ProjectConfig,
   TaskKind,
   TaskRecord,
   TaskStatus,
+  ToolSafetyDecision,
+  ToolTier,
   WorkerProfile
 } from '@self-engine/protocol';
 
@@ -82,6 +87,52 @@ export interface ApplyPackResult {
   brainDocsWritten: string[];
 }
 
+export interface EnqueueNeedInput {
+  id?: string;
+  kind: NeedsYouKind;
+  label: string;
+  code?: string | null;
+  seatId?: string | null;
+  missionId?: string | null;
+  stepId?: string | null;
+  taskId?: string | null;
+  approvalId?: string | null;
+  toolName?: string | null;
+  toolTier?: ToolTier | null;
+  toolArgs?: Record<string, unknown> | null;
+}
+
+export interface HubToolInvokeResponse {
+  status: 'executed' | 'pending_approval';
+  tool: string;
+  tier: ToolTier;
+  result?: unknown;
+  approval?: {
+    id: string;
+    tool: string;
+    tier: ToolTier;
+    args: Record<string, unknown>;
+    reason?: string;
+    status: 'pending' | 'approved' | 'rejected';
+    createdAt: string;
+    decidedAt?: string;
+    note?: string;
+    result?: unknown;
+  };
+  safetyDecision?: ToolSafetyDecision;
+  needsYouItem?: NeedsYouItemRecord;
+}
+
+export class HubApiError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string
+  ) {
+    super(message);
+    this.name = 'HubApiError';
+  }
+}
+
 export class HubClient {
   readonly baseUrl: string;
   private readonly token?: string;
@@ -115,7 +166,10 @@ export class HubClient {
 
     const text = await res.text();
     if (!res.ok) {
-      throw new Error(`Hub API ${method} ${path} failed (${res.status}): ${text || res.statusText}`);
+      throw new HubApiError(
+        res.status,
+        `Hub API ${method} ${path} failed (${res.status}): ${text || res.statusText}`
+      );
     }
     if (!text) {
       return {} as T;
@@ -131,7 +185,10 @@ export class HubClient {
     });
     const text = await res.text();
     if (!res.ok) {
-      throw new Error(`Hub API ${method} ${path} failed (${res.status}): ${text || res.statusText}`);
+      throw new HubApiError(
+        res.status,
+        `Hub API ${method} ${path} failed (${res.status}): ${text || res.statusText}`
+      );
     }
     return text;
   }
@@ -250,5 +307,54 @@ export class HubClient {
       packId,
       overwrite
     });
+  }
+
+  async listToolApprovals(status?: 'pending' | 'approved' | 'rejected'): Promise<{
+    approvals: Array<NonNullable<HubToolInvokeResponse['approval']>>;
+  }> {
+    const suffix = status ? `?status=${encodeURIComponent(status)}` : '';
+    return this.requestJson('GET', `/api/tools/approvals${suffix}`);
+  }
+
+  async invokeLocalTool(
+    tool: string,
+    args: Record<string, unknown> = {},
+    reason?: string
+  ): Promise<HubToolInvokeResponse> {
+    return this.requestJson<HubToolInvokeResponse>('POST', '/api/tools/invoke', {
+      tool,
+      args,
+      reason
+    });
+  }
+
+  async resolveToolApproval(
+    approvalId: string,
+    approved: boolean,
+    note?: string
+  ): Promise<{
+    approval: NonNullable<HubToolInvokeResponse['approval']>;
+    item?: NeedsYouItemRecord;
+  }> {
+    return this.requestJson('POST', `/api/tools/approvals/${encodeURIComponent(approvalId)}/resolve`, {
+      approved,
+      note
+    });
+  }
+
+  async enqueueNeed(input: EnqueueNeedInput): Promise<{ item: NeedsYouItemRecord }> {
+    return this.requestJson<{ item: NeedsYouItemRecord }>('POST', '/api/onemind/needs-you', input);
+  }
+
+  async resolveNeed(
+    needId: string,
+    approved: boolean,
+    note?: string
+  ): Promise<{ item: NeedsYouItemRecord; seat?: OneMindSeat }> {
+    return this.requestJson<{ item: NeedsYouItemRecord; seat?: OneMindSeat }>(
+      'POST',
+      `/api/onemind/needs-you/${encodeURIComponent(needId)}/resolve`,
+      { approved, note }
+    );
   }
 }

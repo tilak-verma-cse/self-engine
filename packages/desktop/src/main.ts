@@ -24,19 +24,28 @@ export interface DesktopShellOptions {
 
 export class RendererWebviewAdapter implements WebviewAdapter {
   private readonly getWindow: () => ElectronBrowserWindow | null;
+  private readonly snapshots = new Map<string, PageSnapshot>();
 
   constructor(getWindow: () => ElectronBrowserWindow | null) {
     this.getWindow = getWindow;
+  }
+
+  setSnapshot(containerId: string, snapshot: PageSnapshot): void {
+    this.snapshots.set(containerId, { ...snapshot });
+  }
+
+  getSnapshot(containerId: string): PageSnapshot | undefined {
+    const snap = this.snapshots.get(containerId);
+    return snap ? { ...snap } : undefined;
   }
 
   async stagePrompt(containerId: string, prompt: string): Promise<void> {
     this.getWindow()?.webContents.send('webview:stage-prompt', { containerId, prompt });
   }
 
-  async inspectPage(_containerId: string): Promise<PageSnapshot> {
-    // Live inspection is reported by the renderer webview host over IPC;
-    // default to an empty snapshot when no active webview has loaded yet.
-    return {};
+  async inspectPage(containerId: string): Promise<PageSnapshot> {
+    const snap = this.snapshots.get(containerId);
+    return snap ? { ...snap } : {};
   }
 
   async submitPrompt(containerId: string): Promise<void> {
@@ -44,10 +53,16 @@ export class RendererWebviewAdapter implements WebviewAdapter {
   }
 }
 
+export interface RegisterDesktopIpcOptions {
+  adapter?: RendererWebviewAdapter;
+  getWindow?: () => ElectronBrowserWindow | null;
+}
+
 export function registerDesktopIpcHandlers(
   electron: ElectronModule,
   containerManager: ContainerManager,
-  smartBridge: SmartBridge
+  smartBridge: SmartBridge,
+  options: RegisterDesktopIpcOptions = {}
 ): void {
   const { ipcMain, session } = electron;
 
@@ -87,6 +102,61 @@ export function registerDesktopIpcHandlers(
     return containerManager.selectBestContainer((criteria ?? {}) as ContainerTaskCriteria);
   });
 
+  ipcMain.handle('containers:ensure', (_event, input) => {
+    const ensured = containerManager.ensureContainer(input as CreateContainerInput);
+    ensurePartition(ensured.partition);
+    return ensured;
+  });
+
+  ipcMain.handle('containers:release', (_event, id) => {
+    return containerManager.releaseContainer(String(id));
+  });
+
+  ipcMain.handle('containers:open-login', (_event, id) => {
+    const cid = String(id);
+    const container = containerManager.getContainer(cid);
+    if (!container) {
+      throw new Error(`Container "${cid}" not found.`);
+    }
+    ensurePartition(container.partition);
+    options.getWindow?.()?.webContents.send('webview:open-login', {
+      containerId: cid,
+      partition: container.partition,
+      url: container.url,
+    });
+    return { ok: true, container };
+  });
+
+  ipcMain.handle('containers:mark-ready', (_event, id) => {
+    return containerManager.recordSuccess(String(id));
+  });
+
+  ipcMain.handle('containers:check-stage', async (_event, id, snapshot) => {
+    const cid = String(id);
+    const snap = snapshot as PageSnapshot | undefined;
+    if (snap) {
+      options.adapter?.setSnapshot(cid, snap);
+      smartBridge.setPageSnapshot(cid, snap);
+      if (containerManager.getContainer(cid)) {
+        containerManager.autoDetectModel(cid, snap);
+      }
+    }
+    const checks = await smartBridge.evaluateStageChecks(cid);
+    const existing = containerManager.getContainer(cid);
+    if (existing) {
+      if (!checks.readyClear) {
+        if (checks.reason === 'login_required') {
+          containerManager.setStatus(cid, 'needs_login', checks.message ?? undefined);
+        } else if (existing.status !== 'cooldown' && existing.status !== 'error') {
+          containerManager.setStatus(cid, existing.status, checks.message ?? undefined);
+        }
+      } else if (existing.status === 'needs_login' || existing.status === 'error') {
+        containerManager.setStatus(cid, 'ready');
+      }
+    }
+    return checks;
+  });
+
   ipcMain.handle('bridge:stage-task', (_event, request) => {
     return smartBridge.stageTask(request as BridgeTaskRequest);
   });
@@ -109,6 +179,23 @@ export function registerDesktopIpcHandlers(
 
   ipcMain.handle('bridge:list-tasks', () => smartBridge.listTasks());
   ipcMain.handle('bridge:status', () => smartBridge.getStatusSummary());
+  ipcMain.handle('bridge:list-needs-you', () => smartBridge.listPendingUserActions());
+  ipcMain.handle('bridge:resolve-needs-you', (_event, taskId, approved) => {
+    return approved
+      ? smartBridge.resumeTask(String(taskId))
+      : smartBridge.failTask(String(taskId), 'Dismissed by user');
+  });
+
+  ipcMain.handle('webview:snapshot', (_event, containerId, snapshot) => {
+    const cid = String(containerId);
+    const snap = (snapshot ?? {}) as PageSnapshot;
+    options.adapter?.setSnapshot(cid, snap);
+    smartBridge.setPageSnapshot(cid, snap);
+    if (containerManager.getContainer(cid)) {
+      return containerManager.autoDetectModel(cid, snap);
+    }
+    return null;
+  });
 }
 
 export function createDesktopShell(options: DesktopShellOptions): {
@@ -129,7 +216,10 @@ export function createDesktopShell(options: DesktopShellOptions): {
     defaultHubCallbackUrl: options.hubCallbackUrl,
   });
 
-  registerDesktopIpcHandlers(options.electron, containerManager, smartBridge);
+  registerDesktopIpcHandlers(options.electron, containerManager, smartBridge, {
+    adapter: adapter instanceof RendererWebviewAdapter ? adapter : undefined,
+    getWindow: () => mainWindow,
+  });
 
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const preloadPath = path.join(currentDir, 'preload.js');

@@ -251,6 +251,52 @@ export class ContainerManager {
     return this.cloneProfile(profile);
   }
 
+  ensureContainer(input: CreateContainerInput): ContainerProfile {
+    const partition = buildContainerPartition(input.id);
+    const existing = this.containers.get(input.id);
+    if (!existing) {
+      return this.createContainer(input);
+    }
+
+    existing.partition = partition;
+    if (input.label !== undefined && input.label.trim()) {
+      existing.label = input.label.trim();
+    }
+    if (input.url !== undefined && input.url.trim()) {
+      existing.url = input.url.trim();
+    }
+    if (input.capabilities !== undefined) {
+      existing.capabilities = dedupeTags(input.capabilities);
+    }
+    if (input.detectedTier !== undefined) {
+      existing.detectedTier = input.detectedTier;
+    }
+    if (input.detectedModel !== undefined) {
+      existing.detectedModel = input.detectedModel;
+    }
+    if (input.status !== undefined) {
+      existing.status = input.status;
+    }
+    if (input.tierRank !== undefined) {
+      existing.tierRank = input.tierRank;
+    } else if (input.detectedTier !== undefined || input.detectedModel !== undefined) {
+      const defaults = PROVIDER_DEFAULTS[existing.provider];
+      existing.tierRank =
+        defaults.baseTierRank +
+        inferTierBonus(`${existing.detectedTier ?? ''} ${existing.detectedModel ?? ''}`);
+    }
+
+    return this.cloneProfile(existing);
+  }
+
+  releaseContainer(id: string): ContainerProfile {
+    const profile = this.requireContainer(id);
+    profile.status = 'ready';
+    profile.lastError = undefined;
+    profile.cooldownUntil = null;
+    return this.cloneProfile(profile);
+  }
+
   getContainer(id: string): ContainerProfile | undefined {
     this.refreshCooldowns();
     const profile = this.containers.get(id);

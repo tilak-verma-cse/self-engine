@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
+import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
@@ -8,6 +9,13 @@ import {
   EvidenceStanceSchema,
   HypothesisStatusSchema,
   KnowledgeDocKindSchema,
+  NeedsYouKindSchema,
+  NeedsYouStatusSchema,
+  OneMindMissionKindSchema,
+  SeatProviderSchema,
+  SeatSourceSchema,
+  SeatStatusSchema,
+  ToolTierSchema,
   ContextBundleSchema,
   DeliverableSchema,
   getWorkflowPack,
@@ -31,12 +39,21 @@ import {
 } from '@self-engine/protocol';
 import { normalizeBlobRef, type BlobStore } from '@self-engine/storage';
 import { AuthManager, type AuthUser } from './auth.js';
+import { GeminiDecisionsAdapter, type DecisionsReflexAdapter } from './decisions-adapter.js';
 import { DiscoveryEngine } from './discovery.js';
 import {
   compileContextPrompt,
   parseRawDeliverableText,
   resolveEffectiveAllowedPaths
 } from './governance.js';
+import { OneMindService } from './one-mind-service.js';
+import {
+  InMemoryOneMindStore,
+  SqliteDiscoveryStore,
+  SqliteOneMindStore,
+  type OneMindStore
+} from './one-mind-store.js';
+import { ScopedToolBridge, type ScopedApprovalStatus } from './tool-bridge.js';
 import type { SwarmBackend } from './types.js';
 
 export interface HubServerOptions {
@@ -56,6 +73,8 @@ export interface HubServerOptions {
   googleRedirectUri?: string;
   verifyExternalToken?: (token: string) => Promise<AuthUser | null>;
   discoveryEngine?: DiscoveryEngine;
+  decisionsAdapter?: DecisionsReflexAdapter;
+  toolBridge?: ScopedToolBridge;
 }
 
 const MAX_CONTEXT_FILES = 50;
@@ -92,6 +111,9 @@ export class HubServer {
   readonly blobStore: BlobStore;
   readonly auth: AuthManager;
   readonly discovery: DiscoveryEngine;
+  readonly decisionsAdapter: DecisionsReflexAdapter;
+  readonly toolBridge: ScopedToolBridge;
+  readonly oneMind: OneMindService;
 
   private readonly host: string;
   private readonly requestedPort: number;
@@ -142,7 +164,46 @@ export class HubServer {
       googleRedirectUri: opts.googleRedirectUri,
       verifyExternalToken: opts.verifyExternalToken
     });
-    this.discovery = opts.discoveryEngine ?? new DiscoveryEngine();
+    const maybeBackendWithDb = opts.backend as unknown as {
+      getDatabase?: () => DatabaseSyncType;
+    };
+    const db =
+      typeof maybeBackendWithDb.getDatabase === 'function'
+        ? maybeBackendWithDb.getDatabase()
+        : null;
+
+    this.discovery =
+      opts.discoveryEngine ??
+      new DiscoveryEngine(db ? { store: new SqliteDiscoveryStore(db) } : {});
+
+    this.decisionsAdapter = opts.decisionsAdapter ?? new GeminiDecisionsAdapter();
+    this.toolBridge =
+      opts.toolBridge ??
+      new ScopedToolBridge({
+        allowedRoots: [this.repoRoot ?? process.cwd()],
+        db
+      });
+
+    const oneMindStore: OneMindStore = db
+      ? new SqliteOneMindStore(db)
+      : new InMemoryOneMindStore();
+
+    this.oneMind = new OneMindService({
+      backend: opts.backend,
+      store: oneMindStore,
+      discovery: this.discovery,
+      decisions: this.decisionsAdapter,
+      toolBridge: this.toolBridge,
+      repoRoot: this.repoRoot,
+      ensureDepartment: async (deptName: string) => {
+        const depts = await this.backend.listDepartments();
+        if (!depts.some((d) => d.name === deptName)) {
+          await this.applyWorkflowPack('software-company');
+        }
+      },
+      onDashboardEvent: (msg) => this.broadcastDashboard(msg),
+      onScheduleDispatch: () => this.scheduleDispatch()
+    });
   }
 
   get port(): number {
@@ -433,6 +494,16 @@ export class HubServer {
           messages: snap.messages
         };
         ws.send(JSON.stringify(msg));
+      }
+      const oneMindSnap = await this.oneMind.getState(snap.project.id);
+      if (ws.readyState === WebSocket.OPEN) {
+        const oneMindMsg: DashboardEventMsg = {
+          type: 'onemind:snapshot',
+          seats: oneMindSnap.seats,
+          missions: oneMindSnap.missions,
+          needsYou: oneMindSnap.needsYou
+        };
+        ws.send(JSON.stringify(oneMindMsg));
       }
     } catch {
       // ignore if closed before snapshot completes
@@ -1675,6 +1746,367 @@ export class HubServer {
           throw new HttpError(404, `Discovery mission not found: ${missionId}`);
         }
         this.sendJson(res, 200, { mission });
+        return;
+      }
+
+      // One Mind Routes
+      if (method === 'GET' && pathname === '/api/onemind/state') {
+        const state = await this.oneMind.getState();
+        this.sendJson(res, 200, state);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/onemind/seats') {
+        const seats = await this.oneMind.listSeats();
+        this.sendJson(res, 200, { seats });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/onemind/seats') {
+        const body = await this.readJsonBody<{
+          id?: string;
+          provider?: unknown;
+          name?: string;
+          url?: string;
+          capabilities?: unknown;
+          source?: unknown;
+          status?: unknown;
+          tierRank?: number;
+          containerId?: string | null;
+          workerId?: string | null;
+        }>(req);
+        if (
+          body.capabilities !== undefined &&
+          (!Array.isArray(body.capabilities) ||
+            !body.capabilities.every((c) => typeof c === 'string'))
+        ) {
+          throw new HttpError(400, 'capabilities must be an array of strings');
+        }
+        const provider = SeatProviderSchema.parse(body.provider);
+        const source = body.source !== undefined ? SeatSourceSchema.parse(body.source) : undefined;
+        const status = body.status !== undefined ? SeatStatusSchema.parse(body.status) : undefined;
+        const seat = await this.oneMind.createSeat({
+          id: body.id,
+          provider,
+          name: body.name,
+          url: body.url,
+          capabilities: body.capabilities as string[] | undefined,
+          source,
+          status,
+          tierRank: body.tierRank,
+          containerId: body.containerId,
+          workerId: body.workerId
+        });
+        this.sendJson(res, 201, { seat });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/onemind/seats/route') {
+        const body = await this.readJsonBody<{
+          stepLabel?: string;
+          requiredCapability?: string;
+          role?: string;
+          goal?: string;
+          pinnedSeatId?: string | null;
+        }>(req);
+        if (!body.stepLabel || !body.requiredCapability || !body.role) {
+          throw new HttpError(400, 'stepLabel, requiredCapability, and role are required');
+        }
+        const decision = await this.oneMind.routeSeat({
+          stepLabel: body.stepLabel,
+          requiredCapability: body.requiredCapability,
+          role: body.role,
+          goal: body.goal,
+          pinnedSeatId: body.pinnedSeatId
+        });
+        this.sendJson(res, 200, { decision });
+        return;
+      }
+
+      const oneMindSeatReleaseMatch = /^\/api\/onemind\/seats\/([^/]+)\/release$/.exec(pathname);
+      if (method === 'POST' && oneMindSeatReleaseMatch) {
+        const seatId = decodeURIComponent(oneMindSeatReleaseMatch[1]);
+        const seat = await this.oneMind.releaseSeat(seatId);
+        this.sendJson(res, 200, { seat });
+        return;
+      }
+
+      const oneMindSeatCooldownMatch = /^\/api\/onemind\/seats\/([^/]+)\/cooldown$/.exec(pathname);
+      if (method === 'POST' && oneMindSeatCooldownMatch) {
+        const seatId = decodeURIComponent(oneMindSeatCooldownMatch[1]);
+        const body = await this.readJsonBody<{ cooldownSec?: number; reason?: string }>(req);
+        const seat = await this.oneMind.cooldownSeat(seatId, body.cooldownSec, body.reason);
+        this.sendJson(res, 200, { seat });
+        return;
+      }
+
+      const oneMindSeatStageMatch = /^\/api\/onemind\/seats\/([^/]+)\/check-stage$/.exec(pathname);
+      if (method === 'POST' && oneMindSeatStageMatch) {
+        const seatId = decodeURIComponent(oneMindSeatStageMatch[1]);
+        const body = await this.readJsonBody<{
+          url?: string;
+          title?: string;
+          bodyText?: string;
+          htmlSnippet?: string;
+        }>(req);
+        const result = await this.oneMind.checkSeatStage(seatId, body);
+        this.sendJson(res, 200, result);
+        return;
+      }
+
+      const oneMindSeatMatch = /^\/api\/onemind\/seats\/([^/]+)$/.exec(pathname);
+      if (oneMindSeatMatch && method === 'PATCH') {
+        const seatId = decodeURIComponent(oneMindSeatMatch[1]);
+        const body = await this.readJsonBody<{
+          name?: string;
+          status?: unknown;
+          capabilities?: unknown;
+          cooldownSec?: number;
+          livePreview?: string;
+          stagedOverlay?: string;
+          containerId?: string | null;
+          pageSnapshot?: {
+            url?: string;
+            title?: string;
+            bodyText?: string;
+            htmlSnippet?: string;
+          };
+        }>(req);
+        if (
+          body.capabilities !== undefined &&
+          (!Array.isArray(body.capabilities) ||
+            !body.capabilities.every((c) => typeof c === 'string'))
+        ) {
+          throw new HttpError(400, 'capabilities must be an array of strings');
+        }
+        const seat = await this.oneMind.updateSeat(seatId, {
+          name: body.name,
+          status: body.status !== undefined ? SeatStatusSchema.parse(body.status) : undefined,
+          capabilities: body.capabilities as string[] | undefined,
+          cooldownSec: body.cooldownSec,
+          livePreview: body.livePreview,
+          stagedOverlay: body.stagedOverlay,
+          containerId: body.containerId,
+          pageSnapshot: body.pageSnapshot
+        });
+        this.sendJson(res, 200, { seat });
+        return;
+      }
+
+      if (oneMindSeatMatch && method === 'DELETE') {
+        const seatId = decodeURIComponent(oneMindSeatMatch[1]);
+        const result = await this.oneMind.deleteSeat(seatId);
+        this.sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/onemind/missions') {
+        const missions = await this.oneMind.listMissions();
+        this.sendJson(res, 200, { missions });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/onemind/missions') {
+        const body = await this.readJsonBody<{ goal?: string; kind?: unknown }>(req);
+        if (!body.goal || typeof body.goal !== 'string' || !body.goal.trim()) {
+          throw new HttpError(400, 'goal is required');
+        }
+        const kind = body.kind !== undefined ? OneMindMissionKindSchema.parse(body.kind) : undefined;
+        const result = await this.oneMind.createMission({ goal: body.goal, kind });
+        this.sendJson(res, 201, result);
+        return;
+      }
+
+      const oneMindMissionAdvanceMatch = /^\/api\/onemind\/missions\/([^/]+)\/advance$/.exec(
+        pathname
+      );
+      if (method === 'POST' && oneMindMissionAdvanceMatch) {
+        const missionId = decodeURIComponent(oneMindMissionAdvanceMatch[1]);
+        const result = await this.oneMind.advanceMission(missionId);
+        this.sendJson(res, 200, result);
+        return;
+      }
+
+      const oneMindMissionStreamMatch = /^\/api\/onemind\/missions\/([^/]+)\/stream$/.exec(
+        pathname
+      );
+      if (method === 'POST' && oneMindMissionStreamMatch) {
+        const missionId = decodeURIComponent(oneMindMissionStreamMatch[1]);
+        const body = await this.readJsonBody<{
+          stepId?: string;
+          chunk?: string;
+          progress?: number;
+        }>(req);
+        if (!body.stepId || typeof body.chunk !== 'string') {
+          throw new HttpError(400, 'stepId and chunk are required');
+        }
+        const mission = await this.oneMind.streamMissionStep(
+          missionId,
+          body.stepId,
+          body.chunk,
+          body.progress
+        );
+        this.sendJson(res, 200, { mission });
+        return;
+      }
+
+      const oneMindStepSeatMatch = /^\/api\/onemind\/missions\/([^/]+)\/steps\/([^/]+)\/seat$/.exec(
+        pathname
+      );
+      if (method === 'PATCH' && oneMindStepSeatMatch) {
+        const missionId = decodeURIComponent(oneMindStepSeatMatch[1]);
+        const stepId = decodeURIComponent(oneMindStepSeatMatch[2]);
+        const body = await this.readJsonBody<{ seatId?: string | null }>(req);
+        if (body.seatId !== null && typeof body.seatId !== 'string') {
+          throw new HttpError(400, 'seatId must be a string or null');
+        }
+        const mission = await this.oneMind.setStepSeat(missionId, stepId, body.seatId);
+        this.sendJson(res, 200, { mission });
+        return;
+      }
+
+      const oneMindMissionHandoffMatch = /^\/api\/onemind\/missions\/([^/]+)\/handoff$/.exec(
+        pathname
+      );
+      if (method === 'POST' && oneMindMissionHandoffMatch) {
+        const missionId = decodeURIComponent(oneMindMissionHandoffMatch[1]);
+        const result = await this.oneMind.handoffMission(missionId);
+        this.sendJson(res, 200, result);
+        return;
+      }
+
+      const oneMindMissionSaveKbMatch = /^\/api\/onemind\/missions\/([^/]+)\/save-kb$/.exec(
+        pathname
+      );
+      if (method === 'POST' && oneMindMissionSaveKbMatch) {
+        const missionId = decodeURIComponent(oneMindMissionSaveKbMatch[1]);
+        const result = await this.oneMind.saveMissionToKb(missionId);
+        this.sendJson(res, 200, result);
+        return;
+      }
+
+      const oneMindMissionGetMatch = /^\/api\/onemind\/missions\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && oneMindMissionGetMatch) {
+        const missionId = decodeURIComponent(oneMindMissionGetMatch[1]);
+        const mission = await this.oneMind.getMission(missionId);
+        if (!mission) {
+          throw new HttpError(404, `Mission not found: ${missionId}`);
+        }
+        this.sendJson(res, 200, { mission });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/onemind/needs-you') {
+        const statusParam = reqUrl.searchParams.get('status') || undefined;
+        const status =
+          statusParam === 'all'
+            ? 'all'
+            : statusParam
+              ? NeedsYouStatusSchema.parse(statusParam)
+              : undefined;
+        const items = await this.oneMind.listNeedsYou(status);
+        this.sendJson(res, 200, { items });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/onemind/needs-you') {
+        const body = await this.readJsonBody<{
+          id?: string;
+          kind?: unknown;
+          label?: string;
+          code?: string | null;
+          seatId?: string | null;
+          missionId?: string | null;
+          stepId?: string | null;
+          taskId?: string | null;
+          approvalId?: string | null;
+          toolName?: string | null;
+          toolTier?: unknown;
+          toolArgs?: Record<string, unknown> | null;
+        }>(req);
+        if (!body.label || typeof body.label !== 'string') {
+          throw new HttpError(400, 'label is required');
+        }
+        const kind = NeedsYouKindSchema.parse(body.kind);
+        const toolTier =
+          body.toolTier !== undefined && body.toolTier !== null
+            ? ToolTierSchema.parse(body.toolTier)
+            : null;
+        const item = await this.oneMind.enqueueNeed({
+          id: body.id,
+          kind,
+          label: body.label,
+          code: body.code,
+          seatId: body.seatId,
+          missionId: body.missionId,
+          stepId: body.stepId,
+          taskId: body.taskId,
+          approvalId: body.approvalId,
+          toolName: body.toolName,
+          toolTier,
+          toolArgs: body.toolArgs
+        });
+        this.sendJson(res, 201, { item });
+        return;
+      }
+
+      const oneMindNeedResolveMatch = /^\/api\/onemind\/needs-you\/([^/]+)\/resolve$/.exec(
+        pathname
+      );
+      if (method === 'POST' && oneMindNeedResolveMatch) {
+        const needId = decodeURIComponent(oneMindNeedResolveMatch[1]);
+        const body = await this.readJsonBody<{ approved?: boolean; note?: string }>(req);
+        if (typeof body.approved !== 'boolean') {
+          throw new HttpError(400, 'approved boolean is required');
+        }
+        const result = await this.oneMind.resolveNeedsYou(needId, body.approved, body.note);
+        this.sendJson(res, 200, result);
+        return;
+      }
+
+      // Scoped Local Tool Bridge Routes
+      if (method === 'GET' && pathname === '/api/tools/approvals') {
+        const statusParam = reqUrl.searchParams.get('status') || undefined;
+        let status: ScopedApprovalStatus | undefined;
+        if (statusParam) {
+          if (statusParam !== 'pending' && statusParam !== 'approved' && statusParam !== 'rejected') {
+            throw new HttpError(
+              400,
+              'Invalid status filter; expected pending, approved, or rejected'
+            );
+          }
+          status = statusParam;
+        }
+        const approvals = this.toolBridge.listApprovals(status);
+        this.sendJson(res, 200, { approvals });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/tools/invoke') {
+        const body = await this.readJsonBody<{
+          tool?: string;
+          args?: Record<string, unknown>;
+          reason?: string;
+        }>(req);
+        if (!body.tool || typeof body.tool !== 'string') {
+          throw new HttpError(400, 'tool string is required');
+        }
+        const result = await this.oneMind.invokeTool(body.tool, body.args ?? {}, body.reason);
+        this.sendJson(res, 200, result);
+        return;
+      }
+
+      const toolApprovalResolveMatch = /^\/api\/tools\/approvals\/([^/]+)\/resolve$/.exec(
+        pathname
+      );
+      if (method === 'POST' && toolApprovalResolveMatch) {
+        const approvalId = decodeURIComponent(toolApprovalResolveMatch[1]);
+        const body = await this.readJsonBody<{ approved?: boolean; note?: string }>(req);
+        if (typeof body.approved !== 'boolean') {
+          throw new HttpError(400, 'approved boolean is required');
+        }
+        const result = await this.oneMind.resolveToolApproval(approvalId, body.approved, body.note);
+        this.sendJson(res, 200, result);
         return;
       }
 

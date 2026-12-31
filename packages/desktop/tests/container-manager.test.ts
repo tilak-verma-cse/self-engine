@@ -13,6 +13,11 @@ import {
   SmartBridge,
   WebviewAdapter,
 } from '../src/smart-bridge.js';
+import {
+  registerDesktopIpcHandlers,
+  RendererWebviewAdapter,
+} from '../src/main.js';
+import type { ElectronBrowserWindow, ElectronModule } from '../src/electron-types.js';
 
 function createMockAdapter(
   initialSnapshot: PageSnapshot = { url: 'https://claude.ai/new', title: 'Claude' }
@@ -317,5 +322,239 @@ describe('SmartBridge', () => {
     expect(paused.actionReason).toBe('login_required');
     expect(manager.getContainer('chatgpt-default')?.status).toBe('needs_login');
     expect(adapter.staged).toHaveLength(0);
+  });
+
+  it('supports ensureContainer, releaseContainer, evaluateStageChecks, and listPendingUserActions', async () => {
+    const manager = new ContainerManager();
+    const created = manager.ensureContainer({
+      id: 'seat-gemini-1',
+      provider: 'gemini',
+      label: 'Gemini #1',
+      url: 'https://gemini.google.com',
+      capabilities: ['Deep Research'],
+    });
+    expect(created.partition).toBe('persist:container-seat-gemini-1');
+    expect(created.status).toBe('ready');
+
+    // Idempotent update via ensureContainer
+    const updated = manager.ensureContainer({
+      id: 'seat-gemini-1',
+      provider: 'gemini',
+      label: 'Gemini #1 Pro',
+      detectedTier: 'Pro',
+      status: 'busy',
+    });
+    expect(updated.label).toBe('Gemini #1 Pro');
+    expect(updated.status).toBe('busy');
+    expect(updated.partition).toBe('persist:container-seat-gemini-1');
+    expect(manager.listContainers()).toHaveLength(1);
+
+    // releaseContainer resets status to ready and clears error/cooldown while keeping partition
+    manager.recordFailure('seat-gemini-1', 'temp error', { cooldownMs: 60_000 });
+    expect(manager.getContainer('seat-gemini-1')?.status).toBe('cooldown');
+    const released = manager.releaseContainer('seat-gemini-1');
+    expect(released.status).toBe('ready');
+    expect(released.cooldownUntil).toBeNull();
+    expect(released.lastError).toBeUndefined();
+    expect(released.partition).toBe('persist:container-seat-gemini-1');
+
+    // SmartBridge.evaluateStageChecks + listPendingUserActions
+    const adapter = createMockAdapter({ url: 'https://gemini.google.com/app', title: 'Gemini' });
+    const bridge = new SmartBridge({ containerManager: manager, adapter });
+
+    const clearChecks = await bridge.evaluateStageChecks('seat-gemini-1');
+    expect(clearChecks.passedCount).toBe(4);
+    expect(clearChecks.label).toBe('4/4 checks clear');
+    expect(clearChecks.readyClear).toBe(true);
+
+    adapter.setSnapshot({
+      url: 'https://gemini.google.com',
+      bodyText: 'Please complete the reCAPTCHA to verify you are human',
+    });
+    const blockedChecks = await bridge.evaluateStageChecks('seat-gemini-1');
+    expect(blockedChecks.captchaClear).toBe(false);
+    expect(blockedChecks.readyClear).toBe(false);
+    expect(blockedChecks.reason).toBe('captcha_detected');
+
+    const paused = await bridge.stageTask({
+      taskId: 't-pending-action',
+      persona: 'Researcher',
+      instructions: 'Inspect docs',
+      targetContainerId: 'seat-gemini-1',
+    });
+    expect(paused.state).toBe('needs_user_action');
+    const pending = bridge.listPendingUserActions();
+    expect(pending).toHaveLength(1);
+    expect(pending[0].taskId).toBe('t-pending-action');
+  });
+});
+
+describe('registerDesktopIpcHandlers', () => {
+  it('handles pool, login, stage check, needs-you, and webview snapshot IPC channels with mock ElectronModule', async () => {
+    const handlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+    const partitions: string[] = [];
+    const sentMessages: Array<{ channel: string; payload: unknown }> = [];
+
+    const mockWindow: ElectronBrowserWindow = {
+      loadFile: vi.fn(),
+      on: vi.fn(),
+      webContents: {
+        send: (channel: string, payload: unknown) => {
+          sentMessages.push({ channel, payload });
+        },
+      },
+    };
+
+    const mockElectron: ElectronModule = {
+      app: {
+        whenReady: async () => undefined,
+        on: vi.fn(),
+        quit: vi.fn(),
+      },
+      BrowserWindow: vi.fn(() => mockWindow) as unknown as ElectronModule['BrowserWindow'],
+      ipcMain: {
+        handle: (channel, listener) => {
+          handlers.set(channel, listener);
+        },
+      },
+      session: {
+        fromPartition: (partition) => {
+          partitions.push(partition);
+          return {
+            setPermissionRequestHandler: vi.fn(),
+          };
+        },
+      },
+    };
+
+    const containerManager = ContainerManager.createDefaultContainers();
+    const adapter = new RendererWebviewAdapter(() => mockWindow);
+    const smartBridge = new SmartBridge({ containerManager, adapter });
+
+    registerDesktopIpcHandlers(mockElectron, containerManager, smartBridge, {
+      adapter,
+      getWindow: () => mockWindow,
+    });
+
+    const invoke = async <T = unknown>(channel: string, ...args: unknown[]): Promise<T> => {
+      const fn = handlers.get(channel);
+      if (!fn) throw new Error(`Missing handler for ${channel}`);
+      return (await fn({}, ...args)) as T;
+    };
+
+    // containers:ensure
+    const ensured = await invoke<{ id: string; partition: string; status: string }>(
+      'containers:ensure',
+      {
+        id: 'seat-custom-1',
+        provider: 'claude',
+        label: 'Claude Custom',
+        status: 'busy',
+      }
+    );
+    expect(ensured.id).toBe('seat-custom-1');
+    expect(ensured.partition).toBe('persist:container-seat-custom-1');
+    expect(partitions).toContain('persist:container-seat-custom-1');
+
+    // containers:release
+    const released = await invoke<{ status: string }>('containers:release', 'seat-custom-1');
+    expect(released.status).toBe('ready');
+
+    // containers:open-login
+    const openLoginRes = await invoke<{ ok: boolean; container: { id: string } }>(
+      'containers:open-login',
+      'seat-custom-1'
+    );
+    expect(openLoginRes.ok).toBe(true);
+    expect(openLoginRes.container.id).toBe('seat-custom-1');
+    expect(
+      sentMessages.some(
+        (m) =>
+          m.channel === 'webview:open-login' &&
+          (m.payload as { containerId: string }).containerId === 'seat-custom-1'
+      )
+    ).toBe(true);
+
+    // webview:snapshot updates adapter snapshot and auto-detects model
+    const snapUpdated = await invoke<{ detectedModel?: string; status: string }>(
+      'webview:snapshot',
+      'seat-custom-1',
+      {
+        url: 'https://claude.ai/chat',
+        title: 'Claude Opus',
+        bodyText: 'Claude 4 Opus ready',
+      }
+    );
+    expect(snapUpdated.detectedModel).toBe('Claude Opus');
+    expect((await adapter.inspectPage('seat-custom-1')).title).toBe('Claude Opus');
+
+    // containers:check-stage marks needs_login when login wall snapshot is supplied, then clears when clean
+    const blockedStage = await invoke<{
+      loginClear: boolean;
+      readyClear: boolean;
+      reason: string | null;
+    }>('containers:check-stage', 'seat-custom-1', {
+      url: 'https://accounts.google.com/signin',
+      bodyText: 'Please sign in to continue',
+    });
+    expect(blockedStage.loginClear).toBe(false);
+    expect(blockedStage.reason).toBe('login_required');
+    expect(containerManager.getContainer('seat-custom-1')?.status).toBe('needs_login');
+
+    // Stage a task while login wall is active -> bridge:list-needs-you surfaces it
+    const pausedTask = await invoke<{ state: string; taskId: string }>('bridge:stage-task', {
+      taskId: 'ipc-task-1',
+      persona: 'Architect',
+      instructions: 'Design system',
+      targetContainerId: 'seat-custom-1',
+    });
+    expect(pausedTask.state).toBe('needs_user_action');
+
+    const needsList = await invoke<Array<{ taskId: string }>>('bridge:list-needs-you');
+    expect(needsList.map((t) => t.taskId)).toContain('ipc-task-1');
+
+    // containers:mark-ready restores status to ready
+    const markedReady = await invoke<{ status: string }>('containers:mark-ready', 'seat-custom-1');
+    expect(markedReady.status).toBe('ready');
+
+    // Clean stage check passes 4/4
+    const cleanStage = await invoke<{ passedCount: number; label: string }>(
+      'containers:check-stage',
+      'seat-custom-1',
+      {
+        url: 'https://claude.ai/new',
+        title: 'Claude',
+        bodyText: 'Ready for your prompt',
+      }
+    );
+    expect(cleanStage.passedCount).toBe(4);
+    expect(cleanStage.label).toBe('4/4 checks clear');
+
+    // bridge:resolve-needs-you (approved = true -> resumes task to staged)
+    const resumed = await invoke<{ state: string }>(
+      'bridge:resolve-needs-you',
+      'ipc-task-1',
+      true
+    );
+    expect(resumed.state).toBe('staged');
+
+    // Stage second task and dismiss via bridge:resolve-needs-you (approved = false -> failed)
+    await invoke('webview:snapshot', 'gemini-default', {
+      url: 'https://accounts.google.com/signin',
+      bodyText: 'Sign in to continue',
+    });
+    await invoke('bridge:stage-task', {
+      taskId: 'ipc-task-2',
+      persona: 'Researcher',
+      instructions: 'Check docs',
+      targetContainerId: 'gemini-default',
+    });
+    const dismissed = await invoke<{ state: string; error?: string }>(
+      'bridge:resolve-needs-you',
+      'ipc-task-2',
+      false
+    );
+    expect(dismissed.state).toBe('failed');
+    expect(dismissed.error).toBe('Dismissed by user');
   });
 });

@@ -66,6 +66,10 @@ export class LocalBackend implements SwarmBackend {
     this.initSchema();
   }
 
+  getDatabase(): DatabaseSyncType {
+    return this.db;
+  }
+
   close(): void {
     this.db.close();
   }
