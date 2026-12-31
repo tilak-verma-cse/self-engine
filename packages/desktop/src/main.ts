@@ -34,6 +34,10 @@ export class RendererWebviewAdapter implements WebviewAdapter {
     this.snapshots.set(containerId, { ...snapshot });
   }
 
+  deleteSnapshot(containerId: string): void {
+    this.snapshots.delete(containerId);
+  }
+
   getSnapshot(containerId: string): PageSnapshot | undefined {
     const snap = this.snapshots.get(containerId);
     return snap ? { ...snap } : undefined;
@@ -69,7 +73,7 @@ export function registerDesktopIpcHandlers(
   const ensurePartition = (partition: string): void => {
     const sess = session.fromPartition(partition, { cache: true });
     sess.setPermissionRequestHandler?.((_wc, permission, callback) => {
-      const allowed = new Set(['clipboard-read', 'clipboard-sanitized-write', 'notifications']);
+      const allowed = new Set(['clipboard-sanitized-write', 'notifications']);
       callback(allowed.has(permission));
     });
   };
@@ -91,7 +95,9 @@ export function registerDesktopIpcHandlers(
   });
 
   ipcMain.handle('containers:remove', (_event, id) => {
-    return containerManager.removeContainer(String(id));
+    const cid = String(id);
+    options.adapter?.deleteSnapshot(cid);
+    return containerManager.removeContainer(cid);
   });
 
   ipcMain.handle('containers:clear-cooldown', (_event, id) => {
@@ -196,6 +202,19 @@ export function registerDesktopIpcHandlers(
     }
     return null;
   });
+
+  const MAX_CLIPBOARD_BYTES = 64 * 1024;
+  ipcMain.handle('clipboard:write-text', (_event, text) => {
+    const value = String(text ?? '');
+    if (Buffer.byteLength(value, 'utf8') > MAX_CLIPBOARD_BYTES) {
+      return { ok: false };
+    }
+    if (electron.clipboard?.writeText) {
+      electron.clipboard.writeText(value);
+      return { ok: true };
+    }
+    return { ok: false };
+  });
 }
 
 export function createDesktopShell(options: DesktopShellOptions): {
@@ -222,7 +241,10 @@ export function createDesktopShell(options: DesktopShellOptions): {
   });
 
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
-  const preloadPath = path.join(currentDir, 'preload.js');
+  const cjsPreloadPath = path.join(currentDir, 'preload-bridge.cjs');
+  const preloadPath = existsSync(cjsPreloadPath)
+    ? cjsPreloadPath
+    : path.join(currentDir, 'preload.js');
   const rendererPath = path.join(currentDir, 'renderer.html');
 
   const createMainWindow = (): ElectronBrowserWindow => {
@@ -240,7 +262,67 @@ export function createDesktopShell(options: DesktopShellOptions): {
       },
     });
 
+    // Harden embedded <webview> tags against preload injection, nodeIntegration, and unsafe schemes.
+    mainWindow.webContents.on?.('will-attach-webview', (event, webPreferences, params) => {
+      const ev = event as { preventDefault?: () => void };
+      const prefs = (webPreferences ?? {}) as Record<string, unknown>;
+      const webviewParams = (params ?? {}) as Record<string, unknown>;
+
+      delete prefs.preload;
+      delete prefs.preloadURL;
+      prefs.nodeIntegration = false;
+      prefs.contextIsolation = true;
+      prefs.sandbox = true;
+
+      const src = typeof webviewParams.src === 'string' ? webviewParams.src.trim() : '';
+      if (src && src !== 'about:blank') {
+        try {
+          const parsed = new URL(src);
+          if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+            ev.preventDefault?.();
+            return;
+          }
+        } catch {
+          ev.preventDefault?.();
+          return;
+        }
+      }
+
+      const isValidWebviewPartition = (value: unknown): boolean => {
+        if (typeof value !== 'string' || !value) return true;
+        if (!/^persist:container-[a-zA-Z0-9._-]+$/.test(value)) return false;
+        const suffix = value.slice('persist:container-'.length);
+        return suffix !== '.' && suffix !== '..' && !suffix.includes('..');
+      };
+      if (!isValidWebviewPartition(prefs.partition) || !isValidWebviewPartition(webviewParams.partition)) {
+        ev.preventDefault?.();
+        return;
+      }
+    });
+
+    // Prevent the privileged dashboard window from opening popups or navigating away to external origins.
     const dashboardIndex = path.resolve(currentDir, '..', '..', 'dashboard', 'dist', 'index.html');
+    const allowedFilePaths = new Set([
+      path.resolve(dashboardIndex),
+      path.resolve(rendererPath),
+    ]);
+    mainWindow.webContents.setWindowOpenHandler?.(() => ({ action: 'deny' }));
+    mainWindow.webContents.on?.('will-navigate', (event, targetUrl) => {
+      const urlStr = String(targetUrl ?? '');
+      try {
+        const parsed = new URL(urlStr);
+        if (parsed.protocol === 'file:') {
+          const targetPath = path.resolve(fileURLToPath(parsed));
+          if (allowedFilePaths.has(targetPath)) return;
+        } else if (options.hubCallbackUrl && parsed.origin === new URL(options.hubCallbackUrl).origin) {
+          return;
+        }
+      } catch {
+        // fall through to preventDefault
+      }
+      (event as { preventDefault?: () => void }).preventDefault?.();
+    });
+
     void mainWindow.loadFile(existsSync(dashboardIndex) ? dashboardIndex : rendererPath);
     mainWindow.on('closed', () => {
       mainWindow = null;
@@ -255,16 +337,25 @@ export function createDesktopShell(options: DesktopShellOptions): {
 async function bootstrap(): Promise<void> {
   const specifier = 'electron';
   const electron = (await import(/* @vite-ignore */ specifier)) as unknown as ElectronModule;
+  await electron.app.whenReady();
+
   const shell = createDesktopShell({
     electron,
     hubCallbackUrl: process.env.SELF_ENGINE_HUB_CALLBACK_URL,
   });
 
-  await electron.app.whenReady();
-  shell.createMainWindow();
+  let activeWindow: ElectronBrowserWindow | null = shell.createMainWindow();
+  activeWindow.on('closed', () => {
+    activeWindow = null;
+  });
 
   electron.app.on('activate', () => {
-    shell.createMainWindow();
+    if (!activeWindow) {
+      activeWindow = shell.createMainWindow();
+      activeWindow.on('closed', () => {
+        activeWindow = null;
+      });
+    }
   });
 
   electron.app.on('window-all-closed', () => {

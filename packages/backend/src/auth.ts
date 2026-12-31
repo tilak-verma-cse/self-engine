@@ -49,6 +49,7 @@ function safeEqualString(a: string, b: string): boolean {
 export class AuthManager {
   readonly config: AuthConfig;
   private readonly externalTokenCache = new Map<string, { user: AuthUser; expiresAt: number }>();
+  private static readonly MAX_EXTERNAL_TOKEN_CACHE = 2000;
 
   constructor(opts: Partial<AuthConfig> & { mode?: 'local' | 'supabase' | 'dynamodb' } = {}) {
     const coordinatorToken =
@@ -154,7 +155,11 @@ export class AuthManager {
           const k = part.slice(0, eq).trim();
           const v = part.slice(eq + 1).trim();
           if (k === 'se_session' && v) {
-            return decodeURIComponent(v);
+            try {
+              return decodeURIComponent(v);
+            } catch {
+              return null;
+            }
           }
         }
       }
@@ -181,15 +186,32 @@ export class AuthManager {
 
     if (!this.config.verifyExternalToken) return null;
     const cached = this.externalTokenCache.get(token);
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached.user;
+    if (cached) {
+      if (cached.expiresAt > Date.now()) {
+        return cached.user;
+      }
+      this.externalTokenCache.delete(token);
     }
 
     const externalUser = await this.config.verifyExternalToken(token);
     if (externalUser) {
+      const now = Date.now();
+      if (this.externalTokenCache.size >= AuthManager.MAX_EXTERNAL_TOKEN_CACHE) {
+        for (const [k, entry] of this.externalTokenCache) {
+          if (entry.expiresAt <= now) {
+            this.externalTokenCache.delete(k);
+          }
+        }
+        if (this.externalTokenCache.size >= AuthManager.MAX_EXTERNAL_TOKEN_CACHE) {
+          const oldestKey = this.externalTokenCache.keys().next().value;
+          if (oldestKey !== undefined) {
+            this.externalTokenCache.delete(oldestKey);
+          }
+        }
+      }
       this.externalTokenCache.set(token, {
         user: externalUser,
-        expiresAt: Date.now() + 60_000
+        expiresAt: now + 60_000
       });
     }
     return externalUser;

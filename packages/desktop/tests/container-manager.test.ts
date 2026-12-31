@@ -14,6 +14,7 @@ import {
   WebviewAdapter,
 } from '../src/smart-bridge.js';
 import {
+  createDesktopShell,
   registerDesktopIpcHandlers,
   RendererWebviewAdapter,
 } from '../src/main.js';
@@ -556,5 +557,187 @@ describe('registerDesktopIpcHandlers', () => {
     );
     expect(dismissed.state).toBe('failed');
     expect(dismissed.error).toBe('Dismissed by user');
+
+    // clipboard:write-text returns { ok: false } when clipboard is unavailable
+    const noClip = await invoke<{ ok: boolean }>('clipboard:write-text', 'https://example.com');
+    expect(noClip.ok).toBe(false);
+
+    // clipboard:write-text writes text when electron.clipboard is available
+    const written: string[] = [];
+    const handlersWithClip = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+    const clipElectron: ElectronModule = {
+      ...mockElectron,
+      ipcMain: {
+        handle: (channel, listener) => {
+          handlersWithClip.set(channel, listener);
+        },
+      },
+      clipboard: {
+        writeText: (text: string) => {
+          written.push(text);
+        },
+      },
+    };
+    registerDesktopIpcHandlers(clipElectron, containerManager, smartBridge, {
+      adapter,
+      getWindow: () => mockWindow,
+    });
+    const clipRes = (await handlersWithClip.get('clipboard:write-text')!(
+      {},
+      'https://accounts.google.com/o/oauth2/auth'
+    )) as { ok: boolean };
+    expect(clipRes.ok).toBe(true);
+    expect(written).toEqual(['https://accounts.google.com/o/oauth2/auth']);
+
+    // clipboard:write-text rejects oversized payloads (> 64 KiB)
+    const bigRes = (await handlersWithClip.get('clipboard:write-text')!(
+      {},
+      'x'.repeat(70 * 1024)
+    )) as { ok: boolean };
+    expect(bigRes.ok).toBe(false);
+    expect(written).toHaveLength(1);
+  });
+
+  it('rejects path-traversal partition IDs and non-http(s) container URLs', () => {
+    expect(() => buildContainerPartition('.')).toThrow(/Invalid container id/);
+    expect(() => buildContainerPartition('..')).toThrow(/Invalid container id/);
+    expect(() => buildContainerPartition('foo..bar')).toThrow(/Invalid container id/);
+
+    const mgr = new ContainerManager();
+    expect(() =>
+      mgr.createContainer({
+        id: 'safe-1',
+        provider: 'gemini',
+        url: 'javascript:alert(1)',
+      })
+    ).toThrow(/Unsupported container URL protocol/);
+    expect(() =>
+      mgr.createContainer({
+        id: 'safe-2',
+        provider: 'gemini',
+        url: 'file:///etc/passwd',
+      })
+    ).toThrow(/Unsupported container URL protocol/);
+
+    const created = mgr.createContainer({
+      id: 'safe-3',
+      provider: 'gemini',
+      url: 'https://gemini.google.com',
+    });
+    expect(created.url).toBe('https://gemini.google.com');
+    expect(() => mgr.updateProfile('safe-3', { url: 'data:text/html,hi' })).toThrow(
+      /Unsupported container URL protocol/
+    );
+  });
+
+  it('hardens will-attach-webview, will-navigate, and partition permissions in createDesktopShell', () => {
+    const wcListeners = new Map<string, (...args: unknown[]) => void>();
+    const permissionHandlers: Array<
+      (wc: unknown, permission: string, callback: (allow: boolean) => void) => void
+    > = [];
+    let windowOpenResult: { action: 'deny' | 'allow' } | undefined;
+
+    class MockBrowserWindow {
+      webContents = {
+        send: vi.fn(),
+        on: (event: string, listener: (...args: unknown[]) => void) => {
+          wcListeners.set(event, listener);
+        },
+        setWindowOpenHandler: (
+          handler: (details: { url: string }) => { action: 'deny' | 'allow' }
+        ) => {
+          windowOpenResult = handler({ url: 'https://evil.example' });
+        },
+      };
+      loadFile = vi.fn(async () => undefined);
+      on = vi.fn();
+    }
+
+    const mockElectron: ElectronModule = {
+      app: { whenReady: vi.fn(async () => undefined), on: vi.fn(), quit: vi.fn() },
+      BrowserWindow: MockBrowserWindow as unknown as ElectronModule['BrowserWindow'],
+      ipcMain: { handle: vi.fn() },
+      session: {
+        fromPartition: () => ({
+          setPermissionRequestHandler: (handler) => {
+            permissionHandlers.push(handler);
+          },
+        }),
+      },
+    };
+
+    const shell = createDesktopShell({
+      electron: mockElectron,
+      hubCallbackUrl: 'http://127.0.0.1:4040',
+    });
+    shell.createMainWindow();
+
+    // Popups denied
+    expect(windowOpenResult).toEqual({ action: 'deny' });
+
+    // clipboard-read denied on container sessions
+    let allowClipRead = true;
+    let allowNotifications = false;
+    permissionHandlers[0]!({}, 'clipboard-read', (ok) => {
+      allowClipRead = ok;
+    });
+    permissionHandlers[0]!({}, 'notifications', (ok) => {
+      allowNotifications = ok;
+    });
+    expect(allowClipRead).toBe(false);
+    expect(allowNotifications).toBe(true);
+
+    // will-attach-webview hardening
+    const attach = wcListeners.get('will-attach-webview')!;
+    const prefs: Record<string, unknown> = {
+      preload: '/tmp/evil.js',
+      preloadURL: 'file:///tmp/evil.js',
+      nodeIntegration: true,
+      contextIsolation: false,
+      sandbox: false,
+      partition: 'persist:container-acct-work',
+    };
+    const evOk = { preventDefault: vi.fn() };
+    attach(evOk, prefs, {
+      src: 'https://gemini.google.com',
+      partition: 'persist:container-acct-work',
+    });
+    expect(evOk.preventDefault).not.toHaveBeenCalled();
+    expect(prefs.preload).toBeUndefined();
+    expect(prefs.preloadURL).toBeUndefined();
+    expect(prefs.nodeIntegration).toBe(false);
+    expect(prefs.contextIsolation).toBe(true);
+    expect(prefs.sandbox).toBe(true);
+
+    // Reject javascript: src, persist:container-., persist:container-a..b, and evil params.partition
+    const evJs = { preventDefault: vi.fn() };
+    attach(evJs, {}, { src: 'javascript:alert(1)' });
+    expect(evJs.preventDefault).toHaveBeenCalledTimes(1);
+
+    const evDot = { preventDefault: vi.fn() };
+    attach(evDot, { partition: 'persist:container-.' }, { src: 'https://gemini.google.com' });
+    expect(evDot.preventDefault).toHaveBeenCalledTimes(1);
+
+    const evMismatch = { preventDefault: vi.fn() };
+    attach(
+      evMismatch,
+      { partition: 'persist:container-ok' },
+      { src: 'https://gemini.google.com', partition: 'persist:evil' }
+    );
+    expect(evMismatch.preventDefault).toHaveBeenCalledTimes(1);
+
+    // will-navigate blocks arbitrary file:// and external origins, allows hubCallbackUrl origin
+    const nav = wcListeners.get('will-navigate')!;
+    const evFile = { preventDefault: vi.fn() };
+    nav(evFile, 'file:///tmp/evil.html');
+    expect(evFile.preventDefault).toHaveBeenCalledTimes(1);
+
+    const evExt = { preventDefault: vi.fn() };
+    nav(evExt, 'https://evil.example/phish');
+    expect(evExt.preventDefault).toHaveBeenCalledTimes(1);
+
+    const evHub = { preventDefault: vi.fn() };
+    nav(evHub, 'http://127.0.0.1:4040/api/auth/google/callback');
+    expect(evHub.preventDefault).not.toHaveBeenCalled();
   });
 });

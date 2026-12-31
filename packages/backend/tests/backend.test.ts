@@ -7,6 +7,7 @@ import { WebSocket } from 'ws';
 import { LocalFsStore } from '@self-engine/storage';
 import type { DashboardEventMsg, Deliverable, HubToWorkerMsg } from '@self-engine/protocol';
 import { HubServer, LocalBackend } from '../src/index.js';
+import { ScopedToolBridge } from '../src/tool-bridge.js';
 
 function createTempDir(prefix = 'se-backend-test-'): string {
   return mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -1295,5 +1296,122 @@ describe('@self-engine/backend', () => {
     expect(relayJson.deliverableRef).toBeTruthy();
     expect(relayJson.result.task.status).toBe('verified');
     expect(relayJson.result.spawnedSubtasks.map((s) => s.title)).toEqual(['Implement endpoint']);
+  });
+
+  it('hardens cookie decoding, dev-login disable flag, and worker WS spoofing checks', async () => {
+    const { backend, blobStore } = setupLocal();
+    const hub = new HubServer({ backend, blobStore, port: 0, requireAuth: true });
+    cleanupHubs.push(hub);
+    const { url } = await hub.start();
+
+    // Malformed percent-encoding in se_session cookie should return 401, not 500/crash
+    const badCookieRes = await fetch(`${url}/api/state`, {
+      headers: { Cookie: 'se_session=%E0%A4%A' }
+    });
+    expect(badCookieRes.status).toBe(401);
+    expect(badCookieRes.headers.get('x-content-type-options')).toBe('nosniff');
+
+    // SELF_ENGINE_DISABLE_DEV_LOGIN=true blocks /api/auth/dev-login
+    const prev = process.env.SELF_ENGINE_DISABLE_DEV_LOGIN;
+    process.env.SELF_ENGINE_DISABLE_DEV_LOGIN = 'true';
+    try {
+      const disabledRes = await fetch(`${url}/api/auth/dev-login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'blocked' })
+      });
+      expect(disabledRes.status).toBe(403);
+    } finally {
+      if (prev === undefined) {
+        delete process.env.SELF_ENGINE_DISABLE_DEV_LOGIN;
+      } else {
+        process.env.SELF_ENGINE_DISABLE_DEV_LOGIN = prev;
+      }
+    }
+
+    // Worker WebSocket rejects heartbeat spoofed for another workerId
+    const wsUrl = url.replace('http://', 'ws://') + '/ws';
+    const loginRes = await fetch(`${url}/api/auth/dev-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'ws-tester' })
+    });
+    const { token } = (await loginRes.json()) as { token: string };
+
+    const errMsg = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(`${wsUrl}?token=${encodeURIComponent(token)}`);
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error('Timed out waiting for WS error response'));
+      }, 3000);
+      ws.on('open', () => {
+        ws.send(
+          JSON.stringify({
+            type: 'worker:heartbeat',
+            workerId: 'other-worker-id'
+          })
+        );
+      });
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString('utf8')) as { type: string; message?: string };
+        if (msg.type === 'error') {
+          clearTimeout(timer);
+          ws.close();
+          resolve(msg.message ?? '');
+        }
+      });
+      ws.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    expect(errMsg).toContain('Unauthorized workerId');
+
+    // Malformed Host header returns 400 Bad Request instead of throwing unhandled URL error
+    const { port } = new URL(url);
+    const http = await import('node:http');
+    const badHostStatus = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: Number(port),
+          path: '/api/health',
+          headers: { Host: 'bad host:99999' }
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+        }
+      );
+      req.on('error', reject);
+      req.end();
+    });
+    expect(badHostStatus).toBe(400);
+  });
+
+  it('bounds ScopedToolBridge read_file reads and truncates cleanly', async () => {
+    const dir = createTempDir('se-bridge-read-');
+    cleanupDirs.push(dir);
+    const filePath = path.join(dir, 'sample.txt');
+    writeFileSync(filePath, 'abcdefghij', 'utf8');
+
+    const bridge = new ScopedToolBridge({ allowedRoots: [dir] });
+    const res = await bridge.invoke('read_file', { path: filePath, maxBytes: 4 });
+    expect(res.status).toBe('executed');
+    expect(res.result).toEqual({
+      path: filePath,
+      size: 10,
+      truncated: true,
+      content: 'abcd'
+    });
+
+    const zeroRes = await bridge.invoke('read_file', { path: filePath, maxBytes: 0 });
+    expect(zeroRes.status).toBe('executed');
+    expect(zeroRes.result).toEqual({
+      path: filePath,
+      size: 10,
+      truncated: true,
+      content: ''
+    });
   });
 });

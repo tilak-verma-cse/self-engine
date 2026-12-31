@@ -257,8 +257,8 @@ export class HubServer {
 
     await this.ensureInitialized();
 
-    this.wssWorker = new WebSocketServer({ noServer: true });
-    this.wssDashboard = new WebSocketServer({ noServer: true });
+    this.wssWorker = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
+    this.wssDashboard = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
 
     this.wssWorker.on('connection', (ws) => this.handleWorkerWs(ws));
     this.wssDashboard.on('connection', (ws) => void this.handleDashboardWs(ws));
@@ -268,7 +268,14 @@ export class HubServer {
     });
 
     this.httpServer.on('upgrade', (req, socket, head) => {
-      const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+      let reqUrl: URL;
+      try {
+        reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+      } catch {
+        socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       const pathname = reqUrl.pathname;
 
       if (pathname !== '/ws' && pathname !== '/ws/dashboard') {
@@ -576,10 +583,24 @@ export class HubServer {
               break;
             }
             case 'worker:heartbeat': {
+              if (!boundWorkerId || msg.workerId !== boundWorkerId) {
+                this.sendWorkerMsg(ws, {
+                  type: 'error',
+                  message: 'Unauthorized workerId for heartbeat on this socket'
+                });
+                break;
+              }
               await this.backend.heartbeatWorker(msg.workerId, msg.activeTaskId);
               break;
             }
             case 'task:complete': {
+              if (!boundWorkerId || msg.workerId !== boundWorkerId) {
+                this.sendWorkerMsg(ws, {
+                  type: 'error',
+                  message: 'Unauthorized workerId for task:complete on this socket'
+                });
+                break;
+              }
               const buf = await this.blobStore.get(msg.deliverableRef);
               const deliverable = DeliverableSchema.parse(JSON.parse(buf.toString('utf8')));
               const res = await this.backend.submitDeliverable(
@@ -600,6 +621,13 @@ export class HubServer {
               break;
             }
             case 'task:fail': {
+              if (!boundWorkerId || msg.workerId !== boundWorkerId) {
+                this.sendWorkerMsg(ws, {
+                  type: 'error',
+                  message: 'Unauthorized workerId for task:fail on this socket'
+                });
+                break;
+              }
               const res = await this.backend.failTask(msg.taskId, msg.workerId, msg.reason);
               this.broadcastDashboard({ type: 'task:updated', task: res.task });
               this.broadcastDashboard({ type: 'worker:updated', worker: res.worker });
@@ -610,6 +638,13 @@ export class HubServer {
               break;
             }
             case 'worker:cooldown': {
+              if (!boundWorkerId || msg.workerId !== boundWorkerId) {
+                this.sendWorkerMsg(ws, {
+                  type: 'error',
+                  message: 'Unauthorized workerId for worker:cooldown on this socket'
+                });
+                break;
+              }
               const res = await this.backend.cooldownWorker(
                 msg.workerId,
                 msg.retryAfterSec,
@@ -767,6 +802,7 @@ export class HubServer {
     const body = JSON.stringify(data);
     res.writeHead(status, {
       'Content-Type': 'application/json; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type, Authorization',
@@ -839,8 +875,15 @@ export class HubServer {
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const method = (req.method ?? 'GET').toUpperCase();
-    const origin = `http://${req.headers.host ?? `${this.host}:${this.actualPort}`}`;
-    const reqUrl = new URL(req.url ?? '/', origin);
+    let reqUrl: URL;
+    let origin: string;
+    try {
+      origin = `http://${req.headers.host ?? `${this.host}:${this.actualPort}`}`;
+      reqUrl = new URL(req.url ?? '/', origin);
+    } catch {
+      this.sendJson(res, 400, { error: 'Bad Request: malformed URL or Host header' });
+      return;
+    }
     const pathname = reqUrl.pathname;
 
     if (method === 'OPTIONS') {
@@ -883,6 +926,9 @@ export class HubServer {
       }
 
       if (method === 'POST' && pathname === '/api/auth/dev-login') {
+        if (process.env.SELF_ENGINE_DISABLE_DEV_LOGIN === 'true') {
+          throw new HttpError(403, 'dev-login is disabled on this server');
+        }
         const body = await this.readJsonBody<{ name?: string; email?: string | null }>(req);
         const name = typeof body.name === 'string' && body.name.trim() ? body.name : 'local-user';
         const result = this.auth.devLogin(name, body.email ?? null);
@@ -2159,7 +2205,8 @@ export class HubServer {
     const data = readFileSync(targetFile);
     res.writeHead(200, {
       'Content-Type': contentType,
-      'Content-Length': String(data.byteLength)
+      'Content-Length': String(data.byteLength),
+      'X-Content-Type-Options': 'nosniff'
     });
     res.end(data);
   }

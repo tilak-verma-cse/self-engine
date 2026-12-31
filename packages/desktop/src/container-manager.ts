@@ -171,11 +171,36 @@ function inferTierBonus(tierOrModel?: string): number {
   return 0;
 }
 
+export function validateContainerUrl(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) {
+    throw new Error('Container URL must be a non-empty http(s) URL.');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid container URL "${url}".`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(
+      `Unsupported container URL protocol "${parsed.protocol}". Only http: and https: are allowed.`
+    );
+  }
+  return trimmed;
+}
+
 export function buildContainerPartition(id: string): string {
   const trimmed = id.trim();
-  if (!trimmed || !VALID_ID_PATTERN.test(trimmed)) {
+  if (
+    !trimmed ||
+    !VALID_ID_PATTERN.test(trimmed) ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('..')
+  ) {
     throw new Error(
-      `Invalid container id "${id}". Use only letters, numbers, ".", "_", or "-".`
+      `Invalid container id "${id}". Use only letters, numbers, ".", "_", or "-" (without "..").`
     );
   }
   return `persist:container-${trimmed}`;
@@ -236,7 +261,7 @@ export class ContainerManager {
       label: input.label?.trim() || defaults.label,
       provider: input.provider,
       partition,
-      url: input.url?.trim() || defaults.url,
+      url: input.url?.trim() ? validateContainerUrl(input.url) : defaults.url,
       detectedTier: input.detectedTier,
       detectedModel: input.detectedModel,
       capabilities: baseCapabilities,
@@ -263,7 +288,7 @@ export class ContainerManager {
       existing.label = input.label.trim();
     }
     if (input.url !== undefined && input.url.trim()) {
-      existing.url = input.url.trim();
+      existing.url = validateContainerUrl(input.url);
     }
     if (input.capabilities !== undefined) {
       existing.capabilities = dedupeTags(input.capabilities);
@@ -318,8 +343,8 @@ export class ContainerManager {
     if (patch.label !== undefined) {
       profile.label = patch.label.trim() || profile.label;
     }
-    if (patch.url !== undefined) {
-      profile.url = patch.url.trim() || profile.url;
+    if (patch.url !== undefined && patch.url.trim()) {
+      profile.url = validateContainerUrl(patch.url);
     }
     if (patch.detectedTier !== undefined) {
       profile.detectedTier = patch.detectedTier;

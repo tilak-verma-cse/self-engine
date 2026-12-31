@@ -202,6 +202,7 @@ export interface SelfEngineDesktopBridge {
     containerId: string,
     snapshot: DesktopPageSnapshot
   ) => Promise<DesktopContainerProfile | null>;
+  copyText?: (text: string) => Promise<{ ok: boolean }>;
   onStagePrompt?: (
     listener: (payload: { containerId: string; prompt: string }) => void
   ) => () => void;

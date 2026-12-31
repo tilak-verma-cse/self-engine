@@ -50,6 +50,7 @@ export interface DesktopBridgeApi {
     containerId: string,
     snapshot: PageSnapshot
   ) => Promise<ContainerProfile | null>;
+  copyText?: (text: string) => Promise<{ ok: boolean }>;
   onStagePrompt: (
     listener: (payload: { containerId: string; prompt: string }) => void
   ) => () => void;
@@ -114,6 +115,8 @@ export function exposeDesktopBridge(
         containerId,
         snapshot
       ) as Promise<ContainerProfile | null>,
+    copyText: (text) =>
+      ipcRenderer.invoke('clipboard:write-text', String(text ?? '')) as Promise<{ ok: boolean }>,
     onStagePrompt: (listener) => {
       const handler = (_event: unknown, payload: unknown) => {
         listener(payload as { containerId: string; prompt: string });

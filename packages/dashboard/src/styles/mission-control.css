@@ -1414,3 +1414,201 @@
   flex: 1;
   padding: 9px 12px;
 }
+
+/* Shared Account Pool & Logged-in Status Pillbox */
+.mc-account-pillbox {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mc-account-pillbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mc-account-pillbox-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.mc-account-pillbox-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.mc-account-add-form {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.mc-account-input {
+  flex: 1;
+  min-width: 140px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+}
+
+.mc-account-input:focus {
+  border-color: var(--border-strong);
+}
+
+.mc-account-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mc-account-empty,
+.mc-acct-none {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.mc-account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+}
+
+.mc-account-row-isolated {
+  opacity: 0.9;
+}
+
+.mc-account-row-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.mc-acct-status-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.mc-acct-status-ok {
+  color: var(--sem-ready);
+  border-color: rgba(34, 197, 94, 0.3);
+  background: var(--sem-ready-soft);
+}
+
+.mc-acct-status-warn {
+  color: var(--sem-cooldown);
+  border-color: rgba(245, 158, 11, 0.3);
+  background: var(--sem-cooldown-soft);
+}
+
+.mc-acct-status-empty {
+  color: var(--text-muted);
+  background: var(--bg-surface);
+}
+
+.mc-acct-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.mc-acct-email {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.mc-acct-part {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.mc-account-row-sites {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mc-acct-site-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.mc-acct-site-chip:hover {
+  border-color: var(--border-strong);
+}
+
+.mc-acct-site-state {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.mc-account-select {
+  max-width: 170px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 11px;
+  outline: none;
+  cursor: pointer;
+}
+
+.mc-account-select:focus {
+  border-color: var(--border-strong);
+}
+
+.mc-account-picker-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+}
+
+.mc-acct-site-chip.active {
+  border-color: var(--accent-hover);
+  background: var(--bg-elevated);
+  font-weight: 600;
+}

@@ -40,6 +40,8 @@ export interface ElectronBrowserWindow {
   webContents: {
     send: (channel: string, ...args: unknown[]) => void;
     openDevTools?: () => void;
+    on?: (event: string, listener: (...args: unknown[]) => void) => void;
+    setWindowOpenHandler?: (handler: (details: { url: string }) => { action: 'deny' | 'allow' }) => void;
   };
 }
 
@@ -74,9 +76,14 @@ export interface ElectronSessionModule {
   fromPartition: (partition: string, options?: { cache?: boolean }) => ElectronSession;
 }
 
+export interface ElectronClipboard {
+  writeText: (text: string) => void;
+}
+
 export interface ElectronModule {
   app: ElectronApp;
   BrowserWindow: new (options: ElectronBrowserWindowOptions) => ElectronBrowserWindow;
   ipcMain: ElectronIpcMain;
   session: ElectronSessionModule;
+  clipboard?: ElectronClipboard;
 }

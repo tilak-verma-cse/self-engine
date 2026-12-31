@@ -26,6 +26,7 @@ import {
   resolveOneMindNeed,
   saveOneMindMissionToKb,
   setOneMindStepSeat,
+  updateOneMindSeat,
   type DesktopContainerProvider,
   type DesktopContainerStatus,
   type DesktopPageSnapshot,
@@ -98,6 +99,85 @@ interface ElectronWebviewElement extends HTMLElement {
   src?: string;
   getURL?: () => string;
   getTitle?: () => string;
+}
+
+interface AccountProfile {
+  id: string;
+  label: string;
+  email?: string;
+  createdAt: string;
+}
+
+const ACCOUNT_POOL_STORAGE_KEY = 'se_account_pool_v1';
+
+function sanitizeAccountId(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  return cleaned || 'account';
+}
+
+function isValidContainerId(id: string): boolean {
+  return (
+    /^[a-zA-Z0-9._-]+$/.test(id) &&
+    id !== '.' &&
+    id !== '..' &&
+    !id.includes('..')
+  );
+}
+
+function getSeatContainerId(seat: Pick<ArmySeat, 'id' | 'containerId'>): string {
+  const cid = seat.containerId?.trim();
+  return cid && isValidContainerId(cid) ? cid : seat.id;
+}
+
+function getSeatPartition(seat: Pick<ArmySeat, 'id' | 'containerId'>): string {
+  return `persist:container-${getSeatContainerId(seat)}`;
+}
+
+function isRemoteSeat(seat: Pick<ArmySeat, 'id' | 'workerId'>): boolean {
+  return Boolean(seat.workerId || seat.id.startsWith('hub-'));
+}
+
+function isUsableWebUrl(url: string | undefined | null): url is string {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed === 'about:blank') return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function loadAccountPool(): AccountProfile[] {
+  try {
+    const raw = window.localStorage?.getItem(ACCOUNT_POOL_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is AccountProfile =>
+        Boolean(item) &&
+        typeof item.id === 'string' &&
+        typeof item.label === 'string' &&
+        isValidContainerId(item.id)
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveAccountPool(accounts: AccountProfile[]): void {
+  try {
+    window.localStorage?.setItem(ACCOUNT_POOL_STORAGE_KEY, JSON.stringify(accounts));
+  } catch {
+    // ignore storage quota or node env errors
+  }
 }
 
 export interface MissionControlTabProps {
@@ -487,6 +567,12 @@ export function MissionControlTab({
   // Minimal Add Seat state (Provider + optional label only)
   const [newSeatName, setNewSeatName] = useState('');
   const [newSeatProvider, setNewSeatProvider] = useState<SeatProvider>('Gemini');
+  const [accountPool, setAccountPool] = useState<AccountProfile[]>(() => loadAccountPool());
+  const [showAddAccount, setShowAddAccount] = useState(false);
+  const [newAccountLabel, setNewAccountLabel] = useState('');
+  const [newAccountEmail, setNewAccountEmail] = useState('');
+  const [copiedSeatId, setCopiedSeatId] = useState<string | null>(null);
+  const [accountPickerSeatId, setAccountPickerSeatId] = useState<string | null>(null);
   const addSeatInputRef = useRef<HTMLInputElement | null>(null);
   const seenHubNeedsRef = useRef<Set<string>>(new Set());
   const advancingRef = useRef(false);
@@ -495,7 +581,11 @@ export function MissionControlTab({
   const hubConnectedRef = useRef(false);
   hubConnectedRef.current = hubConnected;
   const ensuredContainersRef = useRef<Map<string, string>>(new Map());
+  const ensuredPoolContainersRef = useRef<Set<string>>(new Set());
   const attachedWebviewsRef = useRef<WeakSet<HTMLElement>>(new WeakSet());
+  const webviewRefsRef = useRef<Map<string, ElectronWebviewElement>>(new Map());
+  const liveUrlsRef = useRef<Map<string, string>>(new Map());
+  const copyFeedbackTimerRef = useRef<number | null>(null);
 
   const desktopBridge = getDesktopBridge();
   const isElectron = desktopBridge !== null;
@@ -732,12 +822,21 @@ export function MissionControlTab({
     [openRightStage]
   );
 
-  // Reconcile Electron isolated containers with active seats
+  // Reconcile Electron isolated containers with active seats and shared account partitions
   useEffect(() => {
+    const activeIds = new Set(seats.map((s) => s.id));
+    for (const key of Array.from(ensuredContainersRef.current.keys())) {
+      if (!activeIds.has(key)) ensuredContainersRef.current.delete(key);
+    }
+    for (const key of Array.from(liveUrlsRef.current.keys())) {
+      if (!activeIds.has(key)) liveUrlsRef.current.delete(key);
+    }
+
     if (!isElectron || typeof desktopBridge?.ensureContainer !== 'function') return;
     for (const seat of seats) {
-      if (seat.workerId || seat.id.startsWith('hub-')) continue;
-      const sig = `${seat.provider}|${seat.name}|${seat.url}|${seat.status}`;
+      if (isRemoteSeat(seat)) continue;
+      const cid = getSeatContainerId(seat);
+      const sig = `${cid}|${seat.provider}|${seat.name}|${seat.url}|${seat.status}`;
       if (ensuredContainersRef.current.get(seat.id) === sig) continue;
       ensuredContainersRef.current.set(seat.id, sig);
       void desktopBridge
@@ -750,8 +849,23 @@ export function MissionControlTab({
           status: toDesktopStatus(seat.status)
         })
         .catch(() => undefined);
+      if (cid !== seat.id && !ensuredPoolContainersRef.current.has(cid)) {
+        ensuredPoolContainersRef.current.add(cid);
+        const poolMatch = accountPool.find((a) => a.id === cid);
+        void desktopBridge
+          .ensureContainer({
+            id: cid,
+            provider: toDesktopProvider(seat.provider),
+            label: poolMatch ? `${poolMatch.label} Pool` : cid,
+            url: 'https://accounts.google.com',
+            status: 'needs_login'
+          })
+          .catch(() => {
+            ensuredPoolContainersRef.current.delete(cid);
+          });
+      }
     }
-  }, [isElectron, desktopBridge, seats]);
+  }, [isElectron, desktopBridge, seats, accountPool]);
 
   // Listen for Electron open-seat-login events
   useEffect(() => {
@@ -765,7 +879,13 @@ export function MissionControlTab({
 
   const attachWebviewListeners = useCallback(
     (seat: ArmySeat) => (el: HTMLElement | null) => {
-      if (!el || attachedWebviewsRef.current.has(el)) return;
+      if (!el) {
+        webviewRefsRef.current.delete(seat.id);
+        return;
+      }
+      const wvEl = el as unknown as ElectronWebviewElement;
+      webviewRefsRef.current.set(seat.id, wvEl);
+      if (attachedWebviewsRef.current.has(el)) return;
       attachedWebviewsRef.current.add(el);
 
       const handlePageEvent = () => {
@@ -774,8 +894,9 @@ export function MissionControlTab({
         let currentTitle: string | undefined;
         try {
           if (typeof wv.getURL === 'function') {
-            currentUrl = wv.getURL() || currentUrl;
-          } else if (wv.src) {
+            const u = wv.getURL();
+            if (isUsableWebUrl(u)) currentUrl = u;
+          } else if (isUsableWebUrl(wv.src)) {
             currentUrl = wv.src;
           }
           if (typeof wv.getTitle === 'function') {
@@ -783,6 +904,10 @@ export function MissionControlTab({
           }
         } catch {
           // ignore webview access errors before dom-ready
+        }
+
+        if (isUsableWebUrl(currentUrl)) {
+          liveUrlsRef.current.set(seat.id, currentUrl);
         }
 
         const snapshot: DesktopPageSnapshot = {
@@ -812,7 +937,11 @@ export function MissionControlTab({
                   s.id === seat.id
                     ? {
                         ...s,
-                        status: !checks.loginClear ? 'needs_login' : s.status,
+                        status: !checks.loginClear
+                          ? 'needs_login'
+                          : s.status === 'needs_login'
+                            ? 'ready'
+                            : s.status,
                         stageChecks: {
                           ...checks,
                           checkedAt: new Date().toISOString()
@@ -828,10 +957,245 @@ export function MissionControlTab({
 
       el.addEventListener('did-finish-load', handlePageEvent);
       el.addEventListener('did-navigate', handlePageEvent);
+      el.addEventListener('did-navigate-in-page', handlePageEvent);
       el.addEventListener('page-title-updated', handlePageEvent);
     },
     [desktopBridge]
   );
+
+  // Merge saved account pool with any shared/acct-* containerIds already assigned on seats
+  const derivedAccountPool = useMemo<AccountProfile[]>(() => {
+    const byId = new Map<string, AccountProfile>();
+    for (const acct of accountPool) {
+      byId.set(acct.id, acct);
+    }
+    const counts = new Map<string, number>();
+    for (const seat of seats) {
+      const cid = getSeatContainerId(seat);
+      counts.set(cid, (counts.get(cid) ?? 0) + 1);
+    }
+    for (const seat of seats) {
+      const cid = getSeatContainerId(seat);
+      const isPoolId = cid.startsWith('acct-') || (counts.get(cid) ?? 0) > 1;
+      if (isPoolId && !byId.has(cid)) {
+        const pretty = cid.replace(/^acct-/, '').replace(/[-_]+/g, ' ');
+        byId.set(cid, {
+          id: cid,
+          label: pretty.charAt(0).toUpperCase() + pretty.slice(1),
+          createdAt: new Date().toISOString()
+        });
+      }
+    }
+    return Array.from(byId.values());
+  }, [accountPool, seats]);
+
+  const accountLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const acct of derivedAccountPool) {
+      map.set(acct.id, acct.label);
+    }
+    return map;
+  }, [derivedAccountPool]);
+
+  const handleAddAccount = useCallback(
+    (ev?: React.FormEvent) => {
+      ev?.preventDefault();
+      const label = newAccountLabel.trim();
+      if (!label) {
+        onNotify('info', 'Enter a name for the account (e.g. Personal, Work, Firefox #2).');
+        return;
+      }
+      const baseId = `acct-${sanitizeAccountId(label)}`;
+      let id = baseId;
+      let suffix = 2;
+      const existingIds = new Set(derivedAccountPool.map((a) => a.id));
+      while (existingIds.has(id)) {
+        id = `${baseId}-${suffix}`;
+        suffix += 1;
+      }
+      const entry: AccountProfile = {
+        id,
+        label,
+        ...(newAccountEmail.trim() ? { email: newAccountEmail.trim() } : {}),
+        createdAt: new Date().toISOString()
+      };
+      setAccountPool((prev) => {
+        const next = [...prev, entry];
+        saveAccountPool(next);
+        return next;
+      });
+      if (isElectron && typeof desktopBridge?.ensureContainer === 'function') {
+        void desktopBridge
+          .ensureContainer({
+            id,
+            provider: 'gemini',
+            label: `${label} Pool`,
+            url: 'https://accounts.google.com',
+            status: 'needs_login'
+          })
+          .catch(() => undefined);
+      }
+      setNewAccountLabel('');
+      setNewAccountEmail('');
+      setShowAddAccount(false);
+      onNotify('info', `Added account "${label}" (persist:container-${id}).`);
+    },
+    [derivedAccountPool, desktopBridge, isElectron, newAccountEmail, newAccountLabel, onNotify]
+  );
+
+  const handleAssignAccount = useCallback(
+    (seat: ArmySeat, nextContainerId: string) => {
+      if (isRemoteSeat(seat)) return;
+      const normalized = nextContainerId.trim() || seat.id;
+      liveUrlsRef.current.delete(seat.id);
+      webviewRefsRef.current.delete(seat.id);
+      setSeats((prev) =>
+        prev.map((s) => (s.id === seat.id ? { ...s, containerId: normalized } : s))
+      );
+      if (isElectron && typeof desktopBridge?.ensureContainer === 'function') {
+        if (normalized === seat.id) {
+          void desktopBridge
+            .ensureContainer({
+              id: seat.id,
+              provider: toDesktopProvider(seat.provider),
+              label: seat.name,
+              url: toWebviewSrc(seat.url),
+              capabilities: seat.capabilities,
+              status: toDesktopStatus(seat.status)
+            })
+            .catch(() => undefined);
+        } else if (!ensuredPoolContainersRef.current.has(normalized)) {
+          ensuredPoolContainersRef.current.add(normalized);
+          void desktopBridge
+            .ensureContainer({
+              id: normalized,
+              provider: toDesktopProvider(seat.provider),
+              label: accountLabelById.get(normalized) ?? normalized,
+              url: 'https://accounts.google.com',
+              status: 'needs_login'
+            })
+            .catch(() => {
+              ensuredPoolContainersRef.current.delete(normalized);
+            });
+        }
+      }
+      if (hubConnectedRef.current) {
+        void updateOneMindSeat(seat.id, { containerId: normalized })
+          .then((res) => {
+            setSeats((prev) => upsertById(prev, mapSeatFromApi(res.seat)));
+          })
+          .catch(() => undefined);
+      }
+      const label =
+        normalized === seat.id
+          ? `Isolated (${seat.id})`
+          : accountLabelById.get(normalized) ?? normalized;
+      onNotify('info', `${seat.name} switched to account: ${label}`);
+    },
+    [accountLabelById, desktopBridge, isElectron, onNotify]
+  );
+
+  const handleRemoveAccount = useCallback(
+    (accountId: string) => {
+      setAccountPool((prev) => {
+        const next = prev.filter((a) => a.id !== accountId);
+        saveAccountPool(next);
+        return next;
+      });
+      const affected = seats.filter((s) => getSeatContainerId(s) === accountId);
+      for (const seat of affected) {
+        handleAssignAccount(seat, seat.id);
+      }
+      ensuredPoolContainersRef.current.delete(accountId);
+      if (isElectron && typeof desktopBridge?.removeContainer === 'function') {
+        void desktopBridge.removeContainer(accountId).catch(() => undefined);
+      }
+      onNotify('info', `Removed account "${accountLabelById.get(accountId) ?? accountId}" from pool.`);
+    },
+    [accountLabelById, desktopBridge, handleAssignAccount, isElectron, onNotify, seats]
+  );
+
+  const handleCopySignInLink = useCallback(
+    async (seat: ArmySeat) => {
+      if (isRemoteSeat(seat)) return;
+      const wv = webviewRefsRef.current.get(seat.id);
+      let targetUrl = liveUrlsRef.current.get(seat.id) || toWebviewSrc(seat.url);
+      try {
+        if (wv && typeof wv.getURL === 'function') {
+          const liveUrl = wv.getURL();
+          if (isUsableWebUrl(liveUrl)) targetUrl = liveUrl;
+        } else if (isUsableWebUrl(wv?.src)) {
+          targetUrl = wv.src;
+        }
+      } catch {
+        // ignore webview errors before dom-ready
+      }
+
+      let copied = false;
+      if (typeof desktopBridge?.copyText === 'function') {
+        try {
+          const res = await desktopBridge.copyText(targetUrl);
+          copied = Boolean(res?.ok);
+        } catch {
+          copied = false;
+        }
+      }
+      if (!copied && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(targetUrl);
+          copied = true;
+        } catch {
+          copied = false;
+        }
+      }
+      if (!copied && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        let ta: HTMLTextAreaElement | null = null;
+        try {
+          ta = document.createElement('textarea');
+          ta.value = targetUrl;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.focus();
+          if (typeof ta.select === 'function') ta.select();
+          const execCopy = (document as unknown as { execCommand?: (cmd: string) => boolean }).execCommand;
+          copied = typeof execCopy === 'function' ? execCopy.call(document, 'copy') : false;
+        } catch {
+          copied = false;
+        } finally {
+          if (ta && ta.parentNode) {
+            ta.parentNode.removeChild(ta);
+          }
+        }
+      }
+
+      setCopiedSeatId(seat.id);
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
+      copyFeedbackTimerRef.current = window.setTimeout(() => {
+        setCopiedSeatId((curr) => (curr === seat.id ? null : curr));
+        copyFeedbackTimerRef.current = null;
+      }, 2000);
+
+      const preview = targetUrl.length > 56 ? `${targetUrl.slice(0, 56)}…` : targetUrl;
+      onNotify(
+        'info',
+        copied
+          ? `Copied sign-in link for ${seat.name}: ${preview}`
+          : `Link ready for ${seat.name}: ${preview}`
+      );
+    },
+    [desktopBridge, onNotify]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (copyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(copyFeedbackTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleReleaseSeat = useCallback(
     (seatId: string) => {
@@ -1984,9 +2348,171 @@ export function MissionControlTab({
             </div>
 
             <div className="mc-pane-body">
+              {/* Shared Account Pool & Logged-in Status Pillbox */}
+              <div className="mc-account-pillbox" aria-label="Account Pool and Active Logins">
+                <div className="mc-account-pillbox-head">
+                  <div className="mc-account-pillbox-title">
+                    <strong>Account Pool</strong>
+                    <span className="mc-account-pillbox-meta">
+                      {derivedAccountPool.length} pool{' '}
+                      {derivedAccountPool.length === 1 ? 'account' : 'accounts'} ·{' '}
+                      {allSeats.filter((s) => s.status !== 'needs_login').length}/{allSeats.length}{' '}
+                      sites logged in
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="mc-btn mc-btn-sm"
+                    onClick={() => setShowAddAccount((v) => !v)}
+                  >
+                    {showAddAccount ? 'Cancel' : '+ Add account'}
+                  </button>
+                </div>
+
+                {showAddAccount && (
+                  <form className="mc-account-add-form" onSubmit={handleAddAccount}>
+                    <input
+                      type="text"
+                      className="mc-account-input"
+                      placeholder="Account label (e.g. Personal, Work, FF #2)"
+                      value={newAccountLabel}
+                      onChange={(ev) => setNewAccountLabel(ev.target.value)}
+                      autoFocus
+                    />
+                    <input
+                      type="text"
+                      className="mc-account-input"
+                      placeholder="Email or note (optional)"
+                      value={newAccountEmail}
+                      onChange={(ev) => setNewAccountEmail(ev.target.value)}
+                    />
+                    <button type="submit" className="mc-btn mc-btn-primary mc-btn-sm">
+                      Add
+                    </button>
+                  </form>
+                )}
+
+                <div className="mc-account-rows">
+                  {derivedAccountPool.length === 0 ? (
+                    <div className="mc-account-empty">
+                      No shared accounts yet. Add an account to log in once and reuse it across tabs.
+                    </div>
+                  ) : (
+                    derivedAccountPool.map((acct) => {
+                      const assignedSites = allSeats.filter(
+                        (s) => getSeatContainerId(s) === acct.id
+                      );
+                      const loggedInCount = assignedSites.filter(
+                        (s) => s.status !== 'needs_login'
+                      ).length;
+                      const statusLabel =
+                        assignedSites.length === 0
+                          ? 'Unassigned'
+                          : loggedInCount === assignedSites.length
+                            ? 'Logged in'
+                            : loggedInCount === 0
+                              ? 'Needs login'
+                              : `${loggedInCount}/${assignedSites.length} logged in`;
+                      const statusClass =
+                        assignedSites.length === 0
+                          ? 'empty'
+                          : loggedInCount === assignedSites.length
+                            ? 'ok'
+                            : 'warn';
+
+                      return (
+                        <div key={acct.id} className="mc-account-row">
+                          <div className="mc-account-row-info">
+                            <span className={`mc-acct-status-pill mc-acct-status-${statusClass}`}>
+                              {statusLabel}
+                            </span>
+                            <span className="mc-acct-name">{acct.label}</span>
+                            {acct.email && <span className="mc-acct-email">{acct.email}</span>}
+                            <span className="mc-acct-part">persist:container-{acct.id}</span>
+                          </div>
+                          <div className="mc-account-row-sites">
+                            {assignedSites.length === 0 ? (
+                              <span className="mc-acct-none">Pick this account on any tab below</span>
+                            ) : (
+                              assignedSites.map((site) => (
+                                <button
+                                  key={site.id}
+                                  type="button"
+                                  className="mc-acct-site-chip"
+                                  onClick={() => focusContainer(site.id)}
+                                  title={`Focus ${site.name} (${site.url})`}
+                                >
+                                  <span className={`mc-dot mc-dot-${site.status}`} />
+                                  <span>{site.name}</span>
+                                  <span className="mc-acct-site-state">
+                                    {site.status === 'needs_login' ? 'login' : site.status}
+                                  </span>
+                                </button>
+                              ))
+                            )}
+                            <button
+                              type="button"
+                              className="mc-btn mc-btn-ghost mc-btn-sm"
+                              onClick={() => handleRemoveAccount(acct.id)}
+                              aria-label={`Remove account ${acct.label}`}
+                              title="Remove account from pool"
+                            >
+                              ×
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+
+                  {(() => {
+                    const poolIds = new Set(derivedAccountPool.map((a) => a.id));
+                    const isolatedSites = allSeats.filter(
+                      (s) => !poolIds.has(getSeatContainerId(s))
+                    );
+                    if (isolatedSites.length === 0) return null;
+                    return (
+                      <div className="mc-account-row mc-account-row-isolated">
+                        <div className="mc-account-row-info">
+                          <span className="mc-acct-status-pill mc-acct-status-empty">
+                            Per-tab
+                          </span>
+                          <span className="mc-acct-name">Isolated tabs</span>
+                        </div>
+                        <div className="mc-account-row-sites">
+                          {isolatedSites.map((site) => (
+                            <button
+                              key={site.id}
+                              type="button"
+                              className="mc-acct-site-chip"
+                              onClick={() => focusContainer(site.id)}
+                              title={`Focus ${site.name} (${getSeatPartition(site)})`}
+                            >
+                              <span className={`mc-dot mc-dot-${site.status}`} />
+                              <span>{site.name}</span>
+                              <span className="mc-acct-site-state">
+                                {site.status === 'needs_login' ? 'login' : site.status}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </div>
+              </div>
+
               {stageMode === 'grid' ? (
                 <div className="mc-stage-grid">
-                  {allSeats.map((seat) => (
+                  {allSeats.map((seat) => {
+                    const activeContainerId = getSeatContainerId(seat);
+                    const activePartition = getSeatPartition(seat);
+                    const activeAccountLabel =
+                      activeContainerId === seat.id
+                        ? 'Isolated'
+                        : accountLabelById.get(activeContainerId) ?? activeContainerId;
+
+                    return (
                     <div
                       key={seat.id}
                       className="mc-stage-tile"
@@ -1997,11 +2523,41 @@ export function MissionControlTab({
                           <span className="mc-provider-badge">{seat.provider.slice(0, 1)}</span>
                           <div style={{ minWidth: 0 }}>
                             <div className="mc-tile-title">{seat.name}</div>
-                            <div className="mc-tile-url">{seat.url}</div>
+                            <div className="mc-tile-url">
+                              {activeAccountLabel} · {seat.url}
+                            </div>
                           </div>
                         </div>
 
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <div
+                          style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}
+                          onClick={(ev) => ev.stopPropagation()}
+                        >
+                          {!isRemoteSeat(seat) && (
+                            <>
+                              <button
+                                type="button"
+                                className="mc-account-select"
+                                aria-label={`Select account for ${seat.name}`}
+                                onClick={() =>
+                                  setAccountPickerSeatId((curr) =>
+                                    curr === seat.id ? null : seat.id
+                                  )
+                                }
+                                title="Pick which account pool profile this tab uses"
+                              >
+                                Acct: {activeAccountLabel} ▾
+                              </button>
+                              <button
+                                type="button"
+                                className="mc-btn mc-btn-sm"
+                                onClick={() => void handleCopySignInLink(seat)}
+                                title="Copy current sign-in link to open in Firefox"
+                              >
+                                {copiedSeatId === seat.id ? 'Copied!' : 'Copy link'}
+                              </button>
+                            </>
+                          )}
                           {(seat.stageChecks?.label || seat.status !== 'needs_login') && (
                             <span className="mc-telemetry-badge">
                               {seat.stageChecks?.label ?? '4/4 checks clear'}
@@ -2016,43 +2572,93 @@ export function MissionControlTab({
                           <strong>One Mind</strong> · {seat.stagedOverlay}
                         </div>
 
+                        {!isRemoteSeat(seat) && accountPickerSeatId === seat.id && (
+                          <div
+                            className="mc-account-picker-bar"
+                            onClick={(ev) => ev.stopPropagation()}
+                          >
+                            <span className="mc-acct-none">Use account:</span>
+                            <button
+                              type="button"
+                              className={`mc-acct-site-chip ${activeContainerId === seat.id ? 'active' : ''}`}
+                              onClick={() => {
+                                handleAssignAccount(seat, seat.id);
+                                setAccountPickerSeatId(null);
+                              }}
+                            >
+                              Isolated
+                            </button>
+                            {derivedAccountPool.map((acct) => (
+                              <button
+                                key={acct.id}
+                                type="button"
+                                className={`mc-acct-site-chip ${activeContainerId === acct.id ? 'active' : ''}`}
+                                onClick={() => {
+                                  handleAssignAccount(seat, acct.id);
+                                  setAccountPickerSeatId(null);
+                                }}
+                              >
+                                {acct.label}
+                                {acct.email ? ` (${acct.email})` : ''}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
                         {isElectron ? (
                           <webview
+                            key={`${seat.id}:${activePartition}`}
                             ref={attachWebviewListeners(seat)}
                             className="mc-live-webview"
                             src={toWebviewSrc(seat.url)}
-                            partition={`persist:container-${seat.id}`}
+                            partition={activePartition}
                           />
                         ) : seat.status === 'needs_login' ? (
                           <div className="mc-tile-login-gate">
                             <span>Sign in required in this isolated container.</span>
-                            <button
-                              type="button"
-                              className="mc-btn mc-btn-sm"
-                              onClick={(ev) => {
-                                ev.stopPropagation();
-                                enqueueNeed({
-                                  id: `need-login-${seat.id}`,
-                                  kind: 'login',
-                                  label: `${seat.name} needs login`,
-                                  seatId: seat.id,
-                                  source: 'local'
-                                });
-                              }}
-                            >
-                              Sign in
-                            </button>
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="mc-btn mc-btn-sm"
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  enqueueNeed({
+                                    id: `need-login-${seat.id}`,
+                                    kind: 'login',
+                                    label: `${seat.name} needs login`,
+                                    seatId: seat.id,
+                                    source: 'local'
+                                  });
+                                }}
+                              >
+                                Sign in
+                              </button>
+                              <button
+                                type="button"
+                                className="mc-btn mc-btn-sm"
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  void handleCopySignInLink(seat);
+                                }}
+                              >
+                                {copiedSeatId === seat.id ? 'Copied!' : 'Copy sign-in link'}
+                              </button>
+                            </div>
                           </div>
                         ) : (
                           <div className="mc-tile-output">{seat.livePreview}</div>
                         )}
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : (
                 <div className="mc-stage-focus">
-                  {focusedSeat && (
+                  {focusedSeat && (() => {
+                    const activeContainerId = getSeatContainerId(focusedSeat);
+                    const activePartition = getSeatPartition(focusedSeat);
+                    return (
                     <div className="mc-stage-tile focused">
                       <div className="mc-tile-chrome">
                         <div className="mc-tile-brand">
@@ -2067,12 +2673,41 @@ export function MissionControlTab({
                                 : ' · Pool'}
                             </div>
                             <div className="mc-tile-url">
-                              persist:container-{focusedSeat.id} · {focusedSeat.url}
+                              {activePartition} · {focusedSeat.url}
                             </div>
                           </div>
                         </div>
 
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          {!isRemoteSeat(focusedSeat) && (
+                            <>
+                              <button
+                                type="button"
+                                className="mc-account-select"
+                                aria-label={`Select account for ${focusedSeat.name}`}
+                                onClick={() =>
+                                  setAccountPickerSeatId((curr) =>
+                                    curr === focusedSeat.id ? null : focusedSeat.id
+                                  )
+                                }
+                                title="Pick which account pool profile this tab uses"
+                              >
+                                Acct:{' '}
+                                {activeContainerId === focusedSeat.id
+                                  ? 'Isolated'
+                                  : accountLabelById.get(activeContainerId) ?? activeContainerId}{' '}
+                                ▾
+                              </button>
+                              <button
+                                type="button"
+                                className="mc-btn mc-btn-sm"
+                                onClick={() => void handleCopySignInLink(focusedSeat)}
+                                title="Copy current sign-in link to open in Firefox"
+                              >
+                                {copiedSeatId === focusedSeat.id ? 'Copied!' : 'Copy sign-in link'}
+                              </button>
+                            </>
+                          )}
                           {(focusedSeat.stageChecks?.label || focusedSeat.status !== 'needs_login') && (
                             <span className="mc-telemetry-badge">
                               {focusedSeat.stageChecks?.label ?? '4/4 checks clear'}
@@ -2094,31 +2729,71 @@ export function MissionControlTab({
                           <strong>One Mind</strong> · {focusedSeat.stagedOverlay}
                         </div>
 
+                        {!isRemoteSeat(focusedSeat) && accountPickerSeatId === focusedSeat.id && (
+                          <div className="mc-account-picker-bar">
+                            <span className="mc-acct-none">Use account:</span>
+                            <button
+                              type="button"
+                              className={`mc-acct-site-chip ${activeContainerId === focusedSeat.id ? 'active' : ''}`}
+                              onClick={() => {
+                                handleAssignAccount(focusedSeat, focusedSeat.id);
+                                setAccountPickerSeatId(null);
+                              }}
+                            >
+                              Isolated
+                            </button>
+                            {derivedAccountPool.map((acct) => (
+                              <button
+                                key={acct.id}
+                                type="button"
+                                className={`mc-acct-site-chip ${activeContainerId === acct.id ? 'active' : ''}`}
+                                onClick={() => {
+                                  handleAssignAccount(focusedSeat, acct.id);
+                                  setAccountPickerSeatId(null);
+                                }}
+                              >
+                                {acct.label}
+                                {acct.email ? ` (${acct.email})` : ''}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
                         {isElectron ? (
                           <webview
+                            key={`${focusedSeat.id}:${activePartition}`}
                             ref={attachWebviewListeners(focusedSeat)}
                             className="mc-live-webview"
                             src={toWebviewSrc(focusedSeat.url)}
-                            partition={`persist:container-${focusedSeat.id}`}
+                            partition={activePartition}
                           />
                         ) : focusedSeat.status === 'needs_login' ? (
                           <div className="mc-tile-login-gate">
                             <span>Sign in required in this isolated container.</span>
-                            <button
-                              type="button"
-                              className="mc-btn mc-btn-sm"
-                              onClick={() =>
-                                enqueueNeed({
-                                  id: `need-login-${focusedSeat.id}`,
-                                  kind: 'login',
-                                  label: `${focusedSeat.name} needs login`,
-                                  seatId: focusedSeat.id,
-                                  source: 'local'
-                                })
-                              }
-                            >
-                              Sign in
-                            </button>
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="mc-btn mc-btn-sm"
+                                onClick={() =>
+                                  enqueueNeed({
+                                    id: `need-login-${focusedSeat.id}`,
+                                    kind: 'login',
+                                    label: `${focusedSeat.name} needs login`,
+                                    seatId: focusedSeat.id,
+                                    source: 'local'
+                                  })
+                                }
+                              >
+                                Sign in
+                              </button>
+                              <button
+                                type="button"
+                                className="mc-btn mc-btn-sm"
+                                onClick={() => void handleCopySignInLink(focusedSeat)}
+                              >
+                                {copiedSeatId === focusedSeat.id ? 'Copied!' : 'Copy sign-in link'}
+                              </button>
+                            </div>
                           </div>
                         ) : (
                           <div className="mc-tile-output" style={{ fontSize: 13 }}>
@@ -2127,7 +2802,8 @@ export function MissionControlTab({
                         )}
                       </div>
                     </div>
-                  )}
+                    );
+                  })()}
                 </div>
               )}
             </div>

@@ -12,7 +12,7 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && cp src/preload-bridge.cjs dist/preload-bridge.cjs",
     "test": "vitest run tests/container-manager.test.ts",
     "start": "electron ./dist/main.js"
   },
@@ -23,5 +23,8 @@
     "electron": {
       "optional": true
     }
+  },
+  "devDependencies": {
+    "electron": "^45.8.3"
   }
 }

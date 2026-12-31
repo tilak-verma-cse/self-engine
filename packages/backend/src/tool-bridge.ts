@@ -1,12 +1,16 @@
 import { execFile as execFileCb } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
+  readSync,
   realpathSync,
   statSync,
   writeFileSync
@@ -603,22 +607,35 @@ export class ScopedToolBridge {
 
   private execReadFile(args: Record<string, unknown>) {
     const filePath = this.resolveAllowedPath(readStringArg(args, 'path')!);
-    const maxBytes = readNumberArg(args, 'maxBytes', DEFAULT_MAX_READ_BYTES);
-    const stat = statSync(filePath);
-    if (!stat.isFile()) {
-      throw new Error(`Path "${filePath}" is not a regular file`);
+    const MAX_ALLOWED_READ_BYTES = 10 * 1024 * 1024;
+    const requestedMax = readNumberArg(args, 'maxBytes', DEFAULT_MAX_READ_BYTES);
+    const maxBytes = Math.min(Math.max(requestedMax, 0), MAX_ALLOWED_READ_BYTES);
+    const fd = openSync(filePath, 'r');
+    try {
+      const stat = fstatSync(fd);
+      if (!stat.isFile()) {
+        throw new Error(`Path "${filePath}" is not a regular file`);
+      }
+
+      const truncated = stat.size > maxBytes;
+      const readLen = Math.min(stat.size, maxBytes);
+      const slice = Buffer.alloc(readLen);
+      let offset = 0;
+      while (offset < readLen) {
+        const n = readSync(fd, slice, offset, readLen - offset, offset);
+        if (n === 0) break;
+        offset += n;
+      }
+
+      return {
+        path: filePath,
+        size: stat.size,
+        truncated,
+        content: slice.subarray(0, offset).toString('utf8')
+      };
+    } finally {
+      closeSync(fd);
     }
-
-    const buffer = readFileSync(filePath);
-    const truncated = buffer.length > maxBytes;
-    const slice = truncated ? buffer.subarray(0, maxBytes) : buffer;
-
-    return {
-      path: filePath,
-      size: stat.size,
-      truncated,
-      content: slice.toString('utf8')
-    };
   }
 
   private execSearchFiles(args: Record<string, unknown>) {
@@ -742,7 +759,8 @@ export class ScopedToolBridge {
     const cmdArgs = Array.isArray(args.args)
       ? args.args.map((a) => String(a))
       : undefined;
-    const timeoutMs = readNumberArg(args, 'timeoutMs', DEFAULT_COMMAND_TIMEOUT_MS);
+    const rawTimeout = readNumberArg(args, 'timeoutMs', DEFAULT_COMMAND_TIMEOUT_MS);
+    const timeoutMs = rawTimeout > 0 ? rawTimeout : DEFAULT_COMMAND_TIMEOUT_MS;
 
     try {
       const result = cmdArgs
